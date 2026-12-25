@@ -52,10 +52,16 @@ def calculate_route():
         return jsonify(down_error), 404
 
     routing_engine = RoutingEngine(topology_manager.get_active_graph())
+    endpoint_nodes = {
+        node_id
+        for node_id, node in topology_manager.nodes.items()
+        if node["type"] in topology_manager.ENDPOINT_TYPES
+    }
 
     result = routing_engine.find_shortest_path(
         source,
         destination,
+        non_transit_nodes=endpoint_nodes,
     )
 
     if "error" in result:
@@ -84,10 +90,16 @@ def calculate_multiple_routes():
         return jsonify(down_error), 404
 
     routing_engine = RoutingEngine(topology_manager.get_active_graph())
+    endpoint_nodes = {
+        node_id
+        for node_id, node in topology_manager.nodes.items()
+        if node["type"] in topology_manager.ENDPOINT_TYPES
+    }
 
     result = routing_engine.find_multiple_paths(
         source,
         destination,
+        non_transit_nodes=endpoint_nodes,
     )
 
     if isinstance(result, dict) and "error" in result:

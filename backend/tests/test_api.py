@@ -169,6 +169,84 @@ class TopologyApiTests(unittest.TestCase):
         self.assertEqual(response.status_code, 200)
         self.assertEqual(len(response.json["routes"]), 5)
 
+    def test_server_firewall_types_and_non_transit_endpoints(self):
+        # Host-1 connects to switch-1; host-3 connects to switch-1 and switch-2
+        # with cheap weight, but routing must NOT transit through host-3.
+        nodes = [
+            {"id": "host-1", "type": "host", "label": "Host 1"},
+            {"id": "switch-1", "type": "switch", "label": "Switch 1"},
+            {"id": "host-3", "type": "host", "label": "Transit Trap Host"},
+            {"id": "firewall-1", "type": "firewall", "label": "Firewall 1"},
+            {"id": "switch-2", "type": "switch", "label": "Switch 2"},
+            {"id": "server-1", "type": "server", "label": "Server 1"},
+        ]
+        edges = [
+            {"source": "host-1", "target": "switch-1", "weight": 1},
+            {"source": "switch-1", "target": "host-3", "weight": 1},
+            {"source": "host-3", "target": "switch-2", "weight": 1},
+            {"source": "switch-1", "target": "firewall-1", "weight": 3},
+            {"source": "firewall-1", "target": "switch-2", "weight": 3},
+            {"source": "switch-2", "target": "server-1", "weight": 1},
+        ]
+        saved = self.client.post("/api/topology", json=self.topology(nodes, edges))
+        self.assertEqual(saved.status_code, 200)
+
+        res = self.client.post(
+            "/api/route",
+            json={"source": "host-1", "destination": "server-1"},
+        )
+        self.assertEqual(res.status_code, 200)
+        self.assertEqual(
+            res.json["path"],
+            ["host-1", "switch-1", "firewall-1", "switch-2", "server-1"],
+        )
+        self.assertEqual(res.json["total_cost"], 8)
+
+    def test_disconnected_and_30_node_scalable_topologies(self):
+        # Disconnected topology returns 404 cleanly
+        self.client.post(
+            "/api/topology",
+            json=self.topology(
+                nodes=[
+                    {"id": "host-1", "type": "host", "label": "Host 1"},
+                    {"id": "host-2", "type": "host", "label": "Host 2"},
+                ],
+                edges=[],
+            ),
+        )
+        no_path = self.client.post(
+            "/api/route",
+            json={"source": "host-1", "destination": "host-2"},
+        )
+        self.assertEqual(no_path.status_code, 404)
+
+        # Progressive 30-node linear + mesh topology
+        nodes = [
+            {"id": f"switch-{i}", "type": "switch", "label": f"Switch {i}"}
+            for i in range(1, 11)
+        ] + [
+            {"id": f"host-{i}", "type": "host", "label": f"Host {i}"}
+            for i in range(1, 21)
+        ]
+        edges = [
+            {"source": f"switch-{i}", "target": f"switch-{i + 1}", "weight": 2}
+            for i in range(1, 10)
+        ] + [
+            {"source": "switch-1", "target": "switch-10", "weight": 50},
+            *[
+                {"source": f"host-{i}", "target": f"switch-{(i - 1) % 10 + 1}", "weight": 1}
+                for i in range(1, 21)
+            ],
+        ]
+        saved = self.client.post("/api/topology", json=self.topology(nodes, edges))
+        self.assertEqual(saved.status_code, 200)
+        res = self.client.post(
+            "/api/route",
+            json={"source": "host-1", "destination": "host-10"},
+        )
+        self.assertEqual(res.status_code, 200)
+        self.assertEqual(len(res.json["path"]), 12)
+
 
 if __name__ == "__main__":
     unittest.main()

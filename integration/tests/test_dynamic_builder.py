@@ -84,21 +84,41 @@ class DynamicTopologyBuilderTests(unittest.TestCase):
         self.assertEqual(len({h["mn_name"] for h in spec["hosts"]}), 35)
         self.assertEqual(len({s["mn_name"] for s in spec["switches"]}), 5)
 
-    def test_router_nodes_are_rejected_explicitly(self):
+    def test_router_and_firewall_nodes_are_rejected_explicitly(self):
+        for node_type in ("router", "firewall"):
+            with self.subTest(node_type=node_type):
+                payload = {
+                    "nodes": [
+                        {"id": "host-1", "type": "host", "label": "Host 1"},
+                        {"id": f"{node_type}-1", "type": node_type, "label": f"{node_type.title()} 1"},
+                    ],
+                    "links": [
+                        {"source": "host-1", "target": f"{node_type}-1", "weight": 1},
+                    ],
+                }
+                with self.assertRaises(ValueError) as ctx:
+                    build_mininet_spec(payload)
+
+                self.assertIn(node_type, str(ctx.exception).lower())
+                self.assertIn("not yet supported", str(ctx.exception).lower())
+
+    def test_server_nodes_map_to_mininet_hosts_cleanly(self):
         payload = {
             "nodes": [
                 {"id": "host-1", "type": "host", "label": "Host 1"},
-                {"id": "router-1", "type": "router", "label": "Router 1"},
+                {"id": "switch-1", "type": "switch", "label": "Switch 1"},
+                {"id": "server-1", "type": "server", "label": "Web Server"},
             ],
             "links": [
-                {"source": "host-1", "target": "router-1", "weight": 1},
+                {"source": "host-1", "target": "switch-1", "weight": 1},
+                {"source": "switch-1", "target": "server-1", "weight": 1},
             ],
         }
-        with self.assertRaises(ValueError) as ctx:
-            build_mininet_spec(payload)
-
-        self.assertIn("router", str(ctx.exception).lower())
-        self.assertIn("not yet supported", str(ctx.exception).lower())
+        spec = build_mininet_spec(payload)
+        self.assertEqual(len(spec["hosts"]), 2)
+        self.assertEqual([h["mn_name"] for h in spec["hosts"]], ["h1", "h2"])
+        self.assertEqual(spec["hosts"][1]["node_type"], "server")
+        self.assertEqual(spec["hosts"][1]["ip"], "10.0.0.2/24")
 
     def test_switch_cycle_emits_warning(self):
         payload = {

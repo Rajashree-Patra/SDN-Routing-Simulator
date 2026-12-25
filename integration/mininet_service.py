@@ -272,6 +272,7 @@ def introspect_network(net, spec, ofport_map=None):
         enriched_hosts.append({
             "id": host_spec["id"],
             "mn_name": mn_name,
+            "node_type": host_spec.get("node_type", "host"),
             "label": host_spec["label"],
             "ip": ip_val,
             "cidr": host_spec["ip"],

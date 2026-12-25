@@ -6,7 +6,8 @@ import networkx as nx
 
 class TopologyManager:
     MAX_NODES = 40
-    NODE_TYPES = {"host", "switch", "router"}
+    NODE_TYPES = {"host", "server", "switch", "router", "firewall"}
+    ENDPOINT_TYPES = {"host", "server"}
     VALID_STATUSES = {"up", "down"}
 
     def __init__(self):
@@ -16,6 +17,15 @@ class TopologyManager:
         self.active_route = None
         self.reroute_count = 0
         self.event_history = []
+        self._reset_callbacks = []
+
+    def register_reset_callback(self, callback):
+        if callable(callback) and callback not in self._reset_callbacks:
+            self._reset_callbacks.append(callback)
+
+    def _notify_reset(self):
+        for callback in self._reset_callbacks:
+            callback()
 
     def add_node(self, node_id, node_type, label, status="up"):
         if (
@@ -111,6 +121,7 @@ class TopologyManager:
         self.active_route = None
         self.reroute_count = 0
         self.event_history = []
+        self._notify_reset()
         return True
 
     def get_node(self, node_id):
@@ -273,3 +284,4 @@ class TopologyManager:
         self.active_route = None
         self.reroute_count = 0
         self.event_history.clear()
+        self._notify_reset()

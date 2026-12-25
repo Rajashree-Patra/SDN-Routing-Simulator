@@ -94,6 +94,9 @@ def reset_live_state():
     reset_analytics_session()
 
 
+topology_manager.register_reset_callback(reset_live_state)
+
+
 def _record_live_event(event_type, message, **details):
     event = {
         "id": len(_live_state["event_history"]) + 1,
@@ -136,7 +139,16 @@ def _perform_live_reroute(reason, trigger_details):
 
     reroute_start = time.monotonic()
     engine = RoutingEngine(topology_manager.get_active_graph())
-    result = engine.find_shortest_path(source, destination)
+    endpoint_nodes = {
+        node_id
+        for node_id, node in topology_manager.nodes.items()
+        if node["type"] in topology_manager.ENDPOINT_TYPES
+    }
+    result = engine.find_shortest_path(
+        source,
+        destination,
+        non_transit_nodes=endpoint_nodes,
+    )
 
     if "error" in result:
         if route_key:
@@ -445,8 +457,8 @@ def translate_path_to_hops(path, mgr, bridge_status):
 
     if src_node is None or dst_node is None:
         raise ValueError("Source or destination node not found in saved topology")
-    if src_node["type"] != "host" or dst_node["type"] != "host":
-        raise ValueError("Live Mininet routes must start and end at host nodes")
+    if src_node["type"] not in topology_manager.ENDPOINT_TYPES or dst_node["type"] not in topology_manager.ENDPOINT_TYPES:
+        raise ValueError("Live Mininet routes must start and end at host or server nodes")
     if src_node["status"] != "up" or dst_node["status"] != "up":
         raise ValueError("Source and destination hosts must be up")
 
@@ -810,8 +822,8 @@ def ping_live_pair():
     dst_node = topology_manager.get_node(destination)
     if src_node is None or dst_node is None:
         return jsonify({"error": "Source or destination node not found"}), 404
-    if src_node["type"] != "host" or dst_node["type"] != "host":
-        return jsonify({"error": "Live ping requires two host nodes"}), 400
+    if src_node["type"] not in topology_manager.ENDPOINT_TYPES or dst_node["type"] not in topology_manager.ENDPOINT_TYPES:
+        return jsonify({"error": "Live ping requires two host or server nodes"}), 400
 
     try:
         status_code, body = _call_bridge(
@@ -894,8 +906,8 @@ def measure_live_throughput():
     dst_node = topology_manager.get_node(destination)
     if src_node is None or dst_node is None:
         return jsonify({"error": "Source or destination node not found"}), 404
-    if src_node["type"] != "host" or dst_node["type"] != "host":
-        return jsonify({"error": "Throughput measurement requires two host nodes"}), 400
+    if src_node["type"] not in topology_manager.ENDPOINT_TYPES or dst_node["type"] not in topology_manager.ENDPOINT_TYPES:
+        return jsonify({"error": "Throughput measurement requires two host or server nodes"}), 400
 
     try:
         status_code, body = _call_bridge(

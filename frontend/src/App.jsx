@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
+import { Monitor, Network, Router, Server, Shield } from "lucide-react";
 
 import {
   ReactFlow,
@@ -40,18 +41,17 @@ import {
   measureLiveThroughput as apiMeasureLiveThroughput,
 } from "./api";
 import PacketEdge from "./components/PacketEdge";
+import DeviceNode from "./components/DeviceNode";
 import MetricsDashboard from "./components/MetricsDashboard";
 import LiveMininetPanel from "./components/LiveMininetPanel";
 import AnalyticsDashboard from "./components/AnalyticsDashboard";
 
-const EDGE_TYPES = {
-  packetEdge: PacketEdge,
+const NODE_TYPES = {
+  deviceNode: DeviceNode,
 };
 
-const NODE_COLORS = {
-  host: "#164e63",
-  switch: "#5b21b6",
-  router: "#9a3412",
+const EDGE_TYPES = {
+  packetEdge: PacketEdge,
 };
 
 const NODE_PLACEMENT = {
@@ -105,8 +105,10 @@ const findNextAvailablePosition = (existingNodes) => {
 
 let nodeCounters = {
   host: 1,
+  server: 1,
   switch: 1,
   router: 1,
+  firewall: 1,
 };
 
 const makeEdgeKey = (a, b) => [a, b].sort().join("::");
@@ -114,32 +116,6 @@ const makeEdgeKey = (a, b) => [a, b].sort().join("::");
 const getNodeType = (node) => node.data?.nodeType || node.id.split("-")[0];
 
 const getNodeBaseLabel = (node) => node.data?.baseLabel || node.data?.label || node.id;
-
-const buildNodeStyle = (type, status = "up") => {
-  if (status === "down") {
-    return {
-      background: "#7f1d1d",
-      color: "#fecaca",
-      border: "2px dashed #ef4444",
-      borderRadius: "10px",
-      padding: "15px",
-      width: 118,
-      textAlign: "center",
-      opacity: 0.82,
-    };
-  }
-
-  return {
-    background: NODE_COLORS[type] || NODE_COLORS.host,
-    color: "#ffffff",
-    border: "1px solid #a78bfa",
-    borderRadius: "10px",
-    padding: "15px",
-    width: 118,
-    textAlign: "center",
-    opacity: 1,
-  };
-};
 
 const buildEdgeStyle = (isDown, isOnRoute) => {
   if (isDown) {
@@ -207,6 +183,8 @@ function App() {
   const [isLiveBusy, setIsLiveBusy] = useState(false);
   const [installedLiveRoute, setInstalledLiveRoute] = useState(null);
   const [livePingResult, setLivePingResult] = useState(null);
+  const [activeBottomTab, setActiveBottomTab] = useState("live");
+  const [selectedNodeId, setSelectedNodeId] = useState("");
   const [statusMessage, setStatusMessage] = useState(null);
   const [topologyDirty, setTopologyDirty] = useState(false);
   const [isClearing, setIsClearing] = useState(false);
@@ -235,6 +213,7 @@ function App() {
 
           return {
             ...node,
+            type: "deviceNode",
             data: {
               ...node.data,
               nodeType: type,
@@ -242,7 +221,6 @@ function App() {
               status,
               label: isDown ? `${baseLabel} (DOWN)` : baseLabel,
             },
-            style: buildNodeStyle(type, status),
           };
         })
       );
@@ -676,8 +654,10 @@ function App() {
 
     const labels = {
       host: "Host",
+      server: "Server",
       switch: "Switch",
       router: "Router",
+      firewall: "Firewall",
     };
 
     const count = nodeCounters[type]++;
@@ -693,6 +673,7 @@ function App() {
 
       const newNode = {
         id,
+        type: "deviceNode",
         position,
         draggable: true,
         data: {
@@ -701,11 +682,11 @@ function App() {
           nodeType: type,
           status: "up",
         },
-        style: buildNodeStyle(type, "up"),
       };
 
       return [...currentNodes, newNode];
     });
+    setSelectedNodeId(id);
     setTopologyDirty(true);
   };
 
@@ -762,18 +743,23 @@ function App() {
     setDestination("");
     setSelectedLinkKey("");
     setSelectedSwitchId("");
+    setSelectedNodeId("");
 
     setRouteResult(null);
     setAvailableRoutes([]);
     setActivePath(null);
+    setInstalledLiveRoute(null);
+    setLivePingResult(null);
     setTopologyDirty(false);
-    await refreshMetrics();
+    await Promise.all([refreshMetrics(), refreshLiveStatus()]);
     showStatus("Topology and simulation state cleared.", "info");
 
     nodeCounters = {
       host: 1,
+      server: 1,
       switch: 1,
       router: 1,
+      firewall: 1,
     };
   };
 
@@ -1147,6 +1133,13 @@ function App() {
   };
 
   const switchNodes = nodes.filter((node) => getNodeType(node) === "switch");
+  const selectedNode = nodes.find((node) => node.id === selectedNodeId) || null;
+  const selectedLiveHost = selectedNode
+    ? (liveStatus?.hosts || []).find((h) => h.id === selectedNode.id)
+    : null;
+  const selectedLiveSwitch = selectedNode
+    ? (liveStatus?.switches || []).find((s) => s.id === selectedNode.id)
+    : null;
   const isBusy = isClearing || isSimulating;
 
   return (
@@ -1154,7 +1147,10 @@ function App() {
       <header className="topbar">
         <div>
           <h1>SDN Routing Simulator</h1>
-          <p>Interactive Network Topology Designer &amp; Failure Simulator</p>
+          <p>
+            Interactive Topology Designer, OpenFlow 1.3 Controller &amp; Live
+            Mininet Analytics
+          </p>
         </div>
 
         <div className="topbar-badges">
@@ -1163,40 +1159,94 @@ function App() {
           )}
           <div className="status">
             <span className="status-dot"></span>
-            Graph Simulation Mode
+            Graph Simulation Ready
+          </div>
+          <div
+            className={`status ${
+              liveStatus?.running ? "status-live-on" : "status-live-off"
+            }`}
+          >
+            <span className="status-dot"></span>
+            {liveStatus?.running
+              ? `Live Mininet (${liveStatus.connected_switches?.length || 0} SW)`
+              : liveStatus?.available
+              ? "Live Bridge Idle"
+              : "Live Bridge Offline"}
           </div>
         </div>
       </header>
 
       <div className="workspace">
         <aside className="sidebar">
-          <h2>Network Nodes</h2>
+          <h2>Network Devices</h2>
 
-          <p className="sidebar-description">Add devices to your network</p>
+          <p className="sidebar-description">
+            Add devices to your topology (max 40)
+          </p>
 
-          <button disabled={isBusy} onClick={() => addNetworkNode("host")}>
-            + Add Host
+          <button
+            className="device-palette-btn"
+            disabled={isBusy}
+            onClick={() => addNetworkNode("host")}
+          >
+            <Monitor size={16} />
+            <span>+ Add Host / PC</span>
           </button>
 
-          <button disabled={isBusy} onClick={() => addNetworkNode("switch")}>
-            + Add Switch
+          <button
+            className="device-palette-btn"
+            disabled={isBusy}
+            onClick={() => addNetworkNode("server")}
+          >
+            <Server size={16} />
+            <span>+ Add Server</span>
           </button>
 
-          <button disabled={isBusy} onClick={() => addNetworkNode("router")}>
-            + Add Router
+          <button
+            className="device-palette-btn"
+            disabled={isBusy}
+            onClick={() => addNetworkNode("switch")}
+          >
+            <Network size={16} />
+            <span>+ Add Switch</span>
           </button>
+
+          <button
+            className="device-palette-btn"
+            disabled={isBusy}
+            onClick={() => addNetworkNode("router")}
+            title="Supported in Graph Simulation mode (not live Mininet)"
+          >
+            <Router size={16} />
+            <span>+ Add Router</span>
+          </button>
+
+          <button
+            className="device-palette-btn"
+            disabled={isBusy}
+            onClick={() => addNetworkNode("firewall")}
+            title="Supported in Graph Simulation mode (not live Mininet)"
+          >
+            <Shield size={16} />
+            <span>+ Add Firewall</span>
+          </button>
+
+          <p className="sidebar-hint">
+            Hosts, Servers &amp; Switches deploy to live Mininet. Routers &amp;
+            Firewalls run in Graph Simulation only.
+          </p>
 
           <div className="divider"></div>
 
-          <h3>Topology Information</h3>
+          <h3>Topology Summary</h3>
 
           <div className="info-card">
-            <span>Total Nodes</span>
-            <strong>{nodes.length}</strong>
+            <span>Devices</span>
+            <strong>{nodes.length} / 40</strong>
           </div>
 
           <div className="info-card">
-            <span>Total Connections</span>
+            <span>Connections</span>
             <strong>{edges.length}</strong>
           </div>
 
@@ -1211,6 +1261,61 @@ function App() {
           >
             Clear Topology
           </button>
+
+          {selectedNode && (
+            <>
+              <div className="divider"></div>
+              <div className="device-inspector">
+                <h3>Selected Device</h3>
+                <div className="inspector-row">
+                  <span>Label</span>
+                  <strong>{getNodeBaseLabel(selectedNode)}</strong>
+                </div>
+                <div className="inspector-row">
+                  <span>ID / Type</span>
+                  <code>
+                    {selectedNode.id} ({getNodeType(selectedNode)})
+                  </code>
+                </div>
+                <div className="inspector-row">
+                  <span>Status</span>
+                  <strong
+                    className={
+                      selectedNode.data?.status === "down"
+                        ? "value-danger"
+                        : "status-active"
+                    }
+                  >
+                    {(selectedNode.data?.status || "up").toUpperCase()}
+                  </strong>
+                </div>
+                {selectedLiveHost && (
+                  <>
+                    <div className="inspector-row">
+                      <span>Live IP</span>
+                      <code>{selectedLiveHost.ip}</code>
+                    </div>
+                    <div className="inspector-row">
+                      <span>Attachment</span>
+                      <code>
+                        {selectedLiveHost.switch_mn_name
+                          ? `${selectedLiveHost.switch_mn_name}:p${selectedLiveHost.switch_port}`
+                          : "unlinked"}
+                      </code>
+                    </div>
+                  </>
+                )}
+                {selectedLiveSwitch && (
+                  <div className="inspector-row">
+                    <span>OVS DPID</span>
+                    <code>
+                      {selectedLiveSwitch.mn_name} ({selectedLiveSwitch.dpid.slice(-4)})
+                    </code>
+                  </div>
+                )}
+              </div>
+            </>
+          )}
         </aside>
 
         <main className="canvas-section">
@@ -1471,7 +1576,10 @@ function App() {
             <ReactFlow
               nodes={nodes}
               edges={edges}
+              nodeTypes={NODE_TYPES}
               edgeTypes={EDGE_TYPES}
+              onNodeClick={(_, node) => setSelectedNodeId(node.id)}
+              onPaneClick={() => setSelectedNodeId("")}
               onEdgeDoubleClick={(_, edge) => editLinkWeight(edge.id)}
               defaultEdgeOptions={{
                 type: "packetEdge",
@@ -1487,56 +1595,108 @@ function App() {
               fitView
               fitViewOptions={{ padding: 0.2 }}
             >
-              <Background color="#444" gap={20} />
+              <Background color="#334155" gap={22} />
               <Controls />
               <MiniMap />
             </ReactFlow>
           </div>
 
-          <MetricsDashboard
-            metrics={metrics}
-            getNodeLabel={getNodeLabel}
-            onRefresh={refreshMetrics}
-          />
+          <div className="dashboard-tabs" role="tablist" aria-label="Dashboard Sections">
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeBottomTab === "live"}
+              className={`dashboard-tab ${
+                activeBottomTab === "live" ? "dashboard-tab-active" : ""
+              }`}
+              onClick={() => setActiveBottomTab("live")}
+            >
+              Live Mininet &amp; OS-Ken
+              <span className="tab-pill">
+                {liveStatus?.running ? "LIVE" : "IDLE"}
+              </span>
+            </button>
 
-          <LiveMininetPanel
-            liveStatus={liveStatus}
-            liveMetrics={liveMetrics}
-            isLiveBusy={isLiveBusy}
-            liveError={liveError}
-            hasNodes={nodes.length > 0}
-            selectedSource={source}
-            selectedDestination={destination}
-            activePath={activePath}
-            installedLiveRoute={installedLiveRoute}
-            livePingResult={livePingResult}
-            getNodeLabel={getNodeLabel}
-            onRefreshStatus={refreshLiveStatus}
-            onStartLive={handleStartLiveNetwork}
-            onStopLive={handleStopLiveNetwork}
-            onVerifyLive={handleVerifyLiveNetwork}
-            onInstallActiveRoute={() => handleInstallLiveRoute(null)}
-            onPingPair={handlePingLivePair}
-            onFailLiveLink={handleFailLiveLink}
-            onRestoreLiveLink={handleRestoreLiveLink}
-            onFailLiveSwitch={handleFailLiveSwitch}
-            onRestoreLiveSwitch={handleRestoreLiveSwitch}
-          />
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeBottomTab === "analytics"}
+              className={`dashboard-tab ${
+                activeBottomTab === "analytics" ? "dashboard-tab-active" : ""
+              }`}
+              onClick={() => setActiveBottomTab("analytics")}
+            >
+              Real-Time Analytics
+              <span className="tab-pill">
+                {(liveAnalytics?.latency_samples?.length || 0) +
+                  (liveAnalytics?.throughput_samples?.length || 0)}
+              </span>
+            </button>
 
-          <AnalyticsDashboard
-            analytics={liveAnalytics}
-            telemetry={liveTelemetry}
-            isLiveRunning={Boolean(liveStatus?.running)}
-            isBusy={isLiveBusy}
-            autoRefresh={analyticsAutoRefresh}
-            selectedSource={source}
-            selectedDestination={destination}
-            analyticsError={analyticsError}
-            onToggleAutoRefresh={() => setAnalyticsAutoRefresh((prev) => !prev)}
-            onRefresh={refreshAnalytics}
-            onMeasureThroughput={handleMeasureThroughput}
-            onResetSession={handleResetAnalytics}
-          />
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeBottomTab === "simulation"}
+              className={`dashboard-tab ${
+                activeBottomTab === "simulation" ? "dashboard-tab-active" : ""
+              }`}
+              onClick={() => setActiveBottomTab("simulation")}
+            >
+              Graph Simulation Metrics
+              <span className="tab-pill tab-pill-sim">SIMULATED</span>
+            </button>
+          </div>
+
+          {activeBottomTab === "live" && (
+            <LiveMininetPanel
+              liveStatus={liveStatus}
+              liveMetrics={liveMetrics}
+              isLiveBusy={isLiveBusy}
+              liveError={liveError}
+              hasNodes={nodes.length > 0}
+              selectedSource={source}
+              selectedDestination={destination}
+              activePath={activePath}
+              installedLiveRoute={installedLiveRoute}
+              livePingResult={livePingResult}
+              getNodeLabel={getNodeLabel}
+              onRefreshStatus={refreshLiveStatus}
+              onStartLive={handleStartLiveNetwork}
+              onStopLive={handleStopLiveNetwork}
+              onVerifyLive={handleVerifyLiveNetwork}
+              onInstallActiveRoute={() => handleInstallLiveRoute(null)}
+              onPingPair={handlePingLivePair}
+              onFailLiveLink={handleFailLiveLink}
+              onRestoreLiveLink={handleRestoreLiveLink}
+              onFailLiveSwitch={handleFailLiveSwitch}
+              onRestoreLiveSwitch={handleRestoreLiveSwitch}
+            />
+          )}
+
+          {activeBottomTab === "analytics" && (
+            <AnalyticsDashboard
+              analytics={liveAnalytics}
+              telemetry={liveTelemetry}
+              isLiveRunning={Boolean(liveStatus?.running)}
+              isBusy={isLiveBusy}
+              autoRefresh={analyticsAutoRefresh}
+              selectedSource={source}
+              selectedDestination={destination}
+              analyticsError={analyticsError}
+              onToggleAutoRefresh={() => setAnalyticsAutoRefresh((prev) => !prev)}
+              onRefresh={refreshAnalytics}
+              onMeasureThroughput={handleMeasureThroughput}
+              onResetSession={handleResetAnalytics}
+            />
+          )}
+
+          {activeBottomTab === "simulation" && (
+            <MetricsDashboard
+              metrics={metrics}
+              getNodeLabel={getNodeLabel}
+              onRefresh={refreshMetrics}
+            />
+          )}
         </main>
       </div>
     </div>

@@ -7,7 +7,7 @@ topology_api = Blueprint("topology_api", __name__)
 
 topology_manager = TopologyManager()
 
-NODE_TYPES = {"host", "switch", "router"}
+NODE_TYPES = TopologyManager.NODE_TYPES
 
 
 def _validate_topology(data):
@@ -46,8 +46,8 @@ def _validate_topology(data):
         node_type = node.get("type", "host")
         if not isinstance(node_type, str) or node_type not in NODE_TYPES:
             raise ValueError(
-                f"Node '{node_id}' has an invalid type; expected host, "
-                "switch, or router"
+                f"Node '{node_id}' has an invalid type; expected one of "
+                f"{', '.join(sorted(NODE_TYPES))}"
             )
 
         label = node.get("label", node_id)

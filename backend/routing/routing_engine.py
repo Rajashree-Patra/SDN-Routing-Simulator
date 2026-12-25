@@ -8,18 +8,35 @@ class RoutingEngine:
     def __init__(self, graph):
         self.graph = graph
 
-    def find_shortest_path(self, source, destination):
+    def _effective_graph(self, source, destination, non_transit_nodes=None):
+        if not non_transit_nodes:
+            return self.graph
+
+        blocked = [
+            node_id
+            for node_id in non_transit_nodes
+            if node_id != source and node_id != destination and node_id in self.graph
+        ]
+        if not blocked:
+            return self.graph
+
+        subgraph = self.graph.copy()
+        subgraph.remove_nodes_from(blocked)
+        return subgraph
+
+    def find_shortest_path(self, source, destination, non_transit_nodes=None):
 
         try:
+            graph = self._effective_graph(source, destination, non_transit_nodes)
             path = nx.dijkstra_path(
-                self.graph,
+                graph,
                 source,
                 destination,
                 weight="weight"
             )
 
             distance = nx.dijkstra_path_length(
-                self.graph,
+                graph,
                 source,
                 destination,
                 weight="weight"
@@ -39,12 +56,13 @@ class RoutingEngine:
         except nx.NodeNotFound:
             return {"error": "Source or destination node not found"}
 
-    def find_multiple_paths(self, source, destination):
+    def find_multiple_paths(self, source, destination, non_transit_nodes=None):
 
         try:
+            graph = self._effective_graph(source, destination, non_transit_nodes)
             paths = islice(
                 nx.shortest_simple_paths(
-                    self.graph,
+                    graph,
                     source,
                     destination,
                     weight="weight"
@@ -58,7 +76,7 @@ class RoutingEngine:
                 results.append({
                     "path": path,
                     "total_cost": sum(
-                        self.graph[path[i]][path[i + 1]].get("weight", 1)
+                        graph[path[i]][path[i + 1]].get("weight", 1)
                         for i in range(len(path) - 1)
                     ),
                     "hops": len(path) - 1

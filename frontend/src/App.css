@@ -1175,3 +1175,223 @@ body {
   color: #ddd6fe;
   font-size: 11px;
 }
+
+/* Phase 8 Redesign: Device Nodes, Inspector & Dashboard Tabs */
+.status-live-on {
+  background: #142a21;
+  color: #86efac;
+  border: 1px solid #16a34a;
+}
+
+.status-live-off {
+  background: #20232e;
+  color: #cbd5e1;
+  border: 1px solid #475569;
+}
+
+.status-live-off .status-dot {
+  background: #94a3b8;
+}
+
+.device-palette-btn {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.sidebar-hint {
+  margin: 4px 0 0;
+  color: #9299aa;
+  font-size: 11px;
+  line-height: 1.45;
+}
+
+.device-inspector {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.device-inspector h3 {
+  margin: 0 0 4px;
+  color: #c4b5fd;
+}
+
+.inspector-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+  color: #aeb5c5;
+  background: #20232e;
+  padding: 7px 10px;
+  border-radius: 6px;
+  border: 1px solid #303443;
+}
+
+.inspector-row code {
+  font-size: 11px;
+  color: #e2e8f0;
+}
+
+.device-node {
+  min-width: 146px;
+  background: var(--device-bg, #164e63);
+  border: 1.5px solid var(--device-accent, #38bdf8);
+  border-radius: 10px;
+  padding: 8px 10px;
+  color: #f8fafc;
+  box-shadow: 0 6px 14px rgba(0, 0, 0, 0.35);
+  transition: box-shadow 0.15s ease, border-color 0.15s ease;
+}
+
+.device-node-selected {
+  box-shadow: 0 0 0 3px rgba(196, 181, 253, 0.55), 0 8px 18px rgba(0, 0, 0, 0.45);
+}
+
+.device-node-down {
+  background: #450a0a;
+  border-color: #ef4444;
+  border-style: dashed;
+  opacity: 0.85;
+}
+
+.device-node-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  margin-bottom: 6px;
+}
+
+.device-type-tag {
+  font-size: 9px;
+  font-weight: 700;
+  letter-spacing: 0.5px;
+  color: var(--device-accent, #38bdf8);
+}
+
+.device-status-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 9px;
+  font-weight: 700;
+}
+
+.pill-up {
+  background: rgba(22, 163, 74, 0.2);
+  color: #86efac;
+  border: 1px solid rgba(34, 197, 94, 0.45);
+}
+
+.pill-down {
+  background: rgba(239, 68, 68, 0.25);
+  color: #fecaca;
+  border: 1px solid rgba(239, 68, 68, 0.6);
+}
+
+.device-status-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: currentColor;
+}
+
+.device-node-body {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+}
+
+.device-icon-wrap {
+  width: 32px;
+  height: 32px;
+  border-radius: 8px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: rgba(15, 17, 23, 0.55);
+  color: var(--device-accent, #38bdf8);
+  flex-shrink: 0;
+}
+
+.device-text {
+  min-width: 0;
+  text-align: left;
+}
+
+.device-label {
+  font-size: 13px;
+  font-weight: 600;
+  color: #f8fafc;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.device-id {
+  font-size: 10px;
+  color: #94a3b8;
+  font-family: ui-monospace, Consolas, monospace;
+}
+
+.device-handle {
+  width: 9px;
+  height: 9px;
+  background: #c4b5fd;
+  border: 1.5px solid #0f1117;
+}
+
+.dashboard-tabs {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 24px;
+  background: #131620;
+  border-top: 1px solid #303443;
+  flex-wrap: wrap;
+}
+
+.dashboard-tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 14px;
+  background: #1d202c;
+  color: #aeb5c5;
+  border: 1px solid #303443;
+  border-radius: 7px;
+  cursor: pointer;
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.dashboard-tab:hover {
+  background: #28233d;
+  color: #e2e8f0;
+}
+
+.dashboard-tab-active {
+  background: #28233d;
+  color: #f8fafc;
+  border-color: #8b5cf6;
+}
+
+.tab-pill {
+  padding: 2px 7px;
+  border-radius: 999px;
+  font-size: 10px;
+  background: #142a21;
+  color: #86efac;
+  border: 1px solid #16a34a;
+}
+
+.tab-pill-sim {
+  background: #28233d;
+  color: #ddd6fe;
+  border-color: #6d4acb;
+}

@@ -14,8 +14,8 @@ import math
 from pathlib import Path
 
 MAX_NODES = 40
-SUPPORTED_LIVE_NODE_TYPES = {"host", "switch"}
-KNOWN_NODE_TYPES = {"host", "switch", "router"}
+SUPPORTED_LIVE_NODE_TYPES = {"host", "server", "switch"}
+KNOWN_NODE_TYPES = {"host", "server", "switch", "router", "firewall"}
 OPENFLOW_VERSION = "OpenFlow13"
 DEFAULT_CONTROLLER_IP = "127.0.0.1"
 DEFAULT_CONTROLLER_PORT = 6653
@@ -149,7 +149,7 @@ def build_mininet_spec(
         raise ValueError("Controller port must be an integer between 1 and 65535")
 
     seen_ids = set()
-    router_ids = []
+    unsupported_ids = []
     hosts = []
     switches = []
     id_to_mn_name = {}
@@ -170,7 +170,7 @@ def build_mininet_spec(
         if not isinstance(node_type, str) or node_type not in KNOWN_NODE_TYPES:
             raise ValueError(
                 f"Node '{node_id}' has invalid type '{node_type}'; "
-                "expected 'host', 'switch', or 'router'"
+                f"expected one of {', '.join(sorted(KNOWN_NODE_TYPES))}"
             )
 
         label = node.get("label", node_id)
@@ -186,17 +186,18 @@ def build_mininet_spec(
 
         seen_ids.add(node_id)
 
-        if node_type == "router":
-            router_ids.append(node_id)
+        if node_type in {"router", "firewall"}:
+            unsupported_ids.append(f"{node_id} ({node_type})")
             continue
 
-        if node_type == "host":
+        if node_type in {"host", "server"}:
             host_num = len(hosts) + 1
             mn_name = f"h{host_num}"
             ip = f"{IP_SUBNET_PREFIX}.{host_num}/{IP_PREFIX_LENGTH}"
             hosts.append({
                 "id": node_id,
                 "mn_name": mn_name,
+                "node_type": node_type,
                 "label": label,
                 "ip": ip,
                 "status": status,
@@ -218,11 +219,11 @@ def build_mininet_spec(
             id_to_mn_name[node_id] = mn_name
             mn_name_to_id[mn_name] = node_id
 
-    if router_ids:
-        joined = ", ".join(router_ids)
+    if unsupported_ids:
+        joined = ", ".join(unsupported_ids)
         raise ValueError(
-            f"Router nodes are not yet supported in live Mininet mode: {joined}. "
-            "Remove router nodes or use graph simulation mode."
+            f"Router and firewall nodes are not yet supported in live Mininet mode: {joined}. "
+            "Use graph simulation mode for routers/firewalls, or remove them to deploy to live Mininet."
         )
 
     links = []

@@ -322,6 +322,30 @@ class SDNLearningSwitchControllerTests(unittest.TestCase):
         self.assertEqual(recorded["details"]["name"], "s1-eth2")
         self.assertTrue(recorded["details"]["link_down"])
 
+    def test_broadcast_flood_deduplication_prevents_loop_storms(self):
+        raw_frame = build_eth_frame(
+            "00:00:00:00:00:01",
+            "ff:ff:ff:ff:ff:ff",
+            ethertype=ether_types.ETH_TYPE_ARP,
+        )
+        msg1 = SimpleNamespace(
+            datapath=self.datapath,
+            match={"in_port": 1},
+            buffer_id=ofproto_v1_3.OFP_NO_BUFFER,
+            data=raw_frame,
+        )
+        msg2 = SimpleNamespace(
+            datapath=self.datapath,
+            match={"in_port": 2},
+            buffer_id=ofproto_v1_3.OFP_NO_BUFFER,
+            data=raw_frame,
+        )
+        self.controller.packet_in_handler(SimpleNamespace(msg=msg1))
+        self.controller.packet_in_handler(SimpleNamespace(msg=msg2))
+
+        # Second identical flood within 1s is suppressed
+        self.datapath.send_msg.assert_called_once()
+
 
 if __name__ == "__main__":
     unittest.main()

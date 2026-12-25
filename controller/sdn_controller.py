@@ -21,6 +21,7 @@ import os
 from pathlib import Path
 import secrets
 import threading
+import time
 
 from os_ken.base import app_manager
 from os_ken.controller import ofp_event
@@ -103,6 +104,7 @@ class SDNLearningSwitchController(app_manager.OSKenApp):
         self._state_lock = threading.Lock()
         self.installed_paths = {}  # route_key -> route spec
         self.openflow_events = []  # recent switch/port OpenFlow events
+        self._recent_floods = {}  # (dpid, src, dst, ethertype) -> monotonic timestamp
 
         # Flow stats wait tracking
         self._stats_lock = threading.Lock()
@@ -796,6 +798,16 @@ class SDNLearningSwitchController(app_manager.OSKenApp):
                 return
             is_known_dst = True
         else:
+            # Suppress repeated broadcast/unknown-unicast floods on cyclic topologies.
+            now = time.monotonic()
+            flood_key = (dpid, src, dst, eth.ethertype)
+            last_flood = self._recent_floods.get(flood_key)
+            if last_flood is not None and (now - last_flood) < 1.0:
+                return
+            if len(self._recent_floods) > 1000:
+                self._recent_floods.clear()
+            self._recent_floods[flood_key] = now
+
             out_port = ofproto.OFPP_FLOOD
             is_known_dst = False
             self.logger.info(
