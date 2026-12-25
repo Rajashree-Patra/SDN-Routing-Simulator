@@ -1,0 +1,40 @@
+# Python environments and generated files
+venv/
+.venv/
+env/
+ENV/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+.coverage.*
+htmlcov/
+
+# Node.js and frontend build output
+node_modules/
+**/node_modules/
+dist/
+dist-ssr/
+
+# Local configuration and credentials
+.env
+.env.*
+!.env.example
+
+# Runtime data and logs
+instance/
+logs/
+*.log
+*.pid
+*.sock
+*.sqlite
+*.sqlite3
+*.db
+
+# Editor and operating-system files
+.vscode/
+.idea/
+.DS_Store

@@ -1,0 +1,226 @@
+* {
+  box-sizing: border-box;
+}
+
+body {
+  margin: 0;
+  font-family: Arial, sans-serif;
+  background: #0f1117;
+  color: #f1f5f9;
+}
+
+.app-container {
+  min-height: 100vh;
+  display: flex;
+  flex-direction: column;
+}
+
+.topbar {
+  height: 85px;
+  padding: 15px 30px;
+  background: #171923;
+  border-bottom: 1px solid #303443;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.topbar h1 {
+  margin: 0;
+  font-size: 23px;
+  color: #c4b5fd;
+}
+
+.topbar p {
+  margin: 6px 0 0;
+  color: #9299aa;
+  font-size: 13px;
+}
+
+.status {
+  background: #202c28;
+  color: #86efac;
+  padding: 9px 15px;
+  border-radius: 20px;
+  font-size: 13px;
+}
+
+.status-dot {
+  display: inline-block;
+  height: 8px;
+  width: 8px;
+  background: #22c55e;
+  border-radius: 50%;
+  margin-right: 8px;
+}
+
+.workspace {
+  display: flex;
+  flex: 1;
+  min-height: calc(100vh - 85px);
+}
+
+.sidebar {
+  width: 260px;
+  flex-shrink: 0;
+  background: #171923;
+  padding: 25px 18px;
+  border-right: 1px solid #303443;
+}
+
+.sidebar h2 {
+  font-size: 19px;
+  margin-top: 0;
+}
+
+.sidebar h3 {
+  font-size: 15px;
+  margin-top: 25px;
+}
+
+.sidebar-description {
+  color: #9299aa;
+  font-size: 13px;
+  margin-bottom: 22px;
+}
+
+.sidebar button {
+  width: 100%;
+  padding: 13px;
+  margin-bottom: 12px;
+  background: #28233d;
+  color: #ddd6fe;
+  border: 1px solid #51417c;
+  border-radius: 7px;
+  cursor: pointer;
+  font-size: 14px;
+  text-align: left;
+}
+
+.sidebar button:hover {
+  background: #493878;
+}
+
+.divider {
+  height: 1px;
+  background: #303443;
+  margin: 25px 0;
+}
+
+.info-card {
+  background: #20232e;
+  padding: 15px;
+  margin-top: 12px;
+  border-radius: 8px;
+  display: flex;
+  justify-content: space-between;
+  font-size: 13px;
+  color: #aeb5c5;
+}
+
+.info-card strong {
+  color: #c4b5fd;
+  font-size: 17px;
+}
+
+.sidebar .clear-button {
+  margin-top: 25px;
+  background: #44232b;
+  border-color: #85404e;
+  color: #fca5a5;
+}
+
+.canvas-section {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.canvas-header {
+  padding: 18px 25px;
+  background: #171923;
+  border-bottom: 1px solid #303443;
+}
+
+.canvas-header h2 {
+  font-size: 18px;
+  margin: 0;
+}
+
+.canvas-header p {
+  color: #9299aa;
+  font-size: 13px;
+  margin-bottom: 0;
+}
+
+.flow-container {
+  flex: 1;
+  min-height: 500px;
+  background: #10131c;
+}
+
+.react-flow__controls button {
+  background: #28233d;
+  fill: white;
+  border-bottom: 1px solid #51417c;
+}
+
+.react-flow__minimap {
+  background: #20232e;
+}
+.routing-panel {
+  background: #171923;
+  padding: 20px 25px;
+  border-bottom: 1px solid #303443;
+  display: flex;
+  align-items: center;
+  gap: 15px;
+  flex-wrap: wrap;
+}
+
+.routing-panel h3 {
+  width: 100%;
+  margin: 0 0 5px;
+  color: #c4b5fd;
+}
+
+.routing-panel label {
+  color: #aeb5c5;
+  font-size: 13px;
+}
+
+.routing-panel select {
+  padding: 10px;
+  background: #28233d;
+  color: white;
+  border: 1px solid #51417c;
+  border-radius: 6px;
+  min-width: 150px;
+}
+
+.routing-panel button {
+  padding: 11px 16px;
+  background: #6d4acb;
+  color: white;
+  border: none;
+  border-radius: 6px;
+  cursor: pointer;
+}
+
+.routing-panel button:hover {
+  background: #805fe0;
+}
+
+.route-result {
+  width: 100%;
+  background: #20232e;
+  padding: 12px 15px;
+  border-radius: 7px;
+  color: #cbd5e1;
+  font-size: 14px;
+}
+
+.route-result p {
+  margin: 6px 0;
+}
