@@ -1,0 +1,15 @@
+{
+  "nodes": [
+    { "id": "host-1", "type": "host", "label": "Host 1" },
+    { "id": "host-2", "type": "host", "label": "Host 2" },
+    { "id": "host-3", "type": "host", "label": "Host 3" },
+    { "id": "switch-1", "type": "switch", "label": "Switch 1" },
+    { "id": "switch-2", "type": "switch", "label": "Switch 2" }
+  ],
+  "links": [
+    { "source": "host-1", "target": "switch-1", "weight": 1 },
+    { "source": "host-2", "target": "switch-1", "weight": 1 },
+    { "source": "switch-1", "target": "switch-2", "weight": 2 },
+    { "source": "switch-2", "target": "host-3", "weight": 1 }
+  ]
+}

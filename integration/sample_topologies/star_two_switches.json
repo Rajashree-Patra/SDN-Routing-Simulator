@@ -1,0 +1,17 @@
+{
+  "nodes": [
+    { "id": "host-1", "type": "host", "label": "Host 1" },
+    { "id": "host-2", "type": "host", "label": "Host 2" },
+    { "id": "host-3", "type": "host", "label": "Host 3" },
+    { "id": "host-4", "type": "host", "label": "Host 4" },
+    { "id": "switch-1", "type": "switch", "label": "Switch 1" },
+    { "id": "switch-2", "type": "switch", "label": "Switch 2" }
+  ],
+  "edges": [
+    { "source": "host-1", "target": "switch-1", "weight": 1 },
+    { "source": "host-2", "target": "switch-1", "weight": 3 },
+    { "source": "switch-1", "target": "switch-2", "weight": 2 },
+    { "source": "host-3", "target": "switch-2", "weight": 1 },
+    { "source": "host-4", "target": "switch-2", "weight": 2 }
+  ]
+}
