@@ -1,6 +1,4 @@
-
-import { useCallback, useState } from "react";
-import axios from "axios";
+import { useCallback, useEffect, useState } from "react";
 
 import {
   ReactFlow,
@@ -15,10 +13,155 @@ import {
 import "@xyflow/react/dist/style.css";
 import "./App.css";
 
+import {
+  saveTopology as apiSaveTopology,
+  clearTopology as apiClearTopology,
+  calculateShortestRoute,
+  calculateAlternativeRoutes,
+  failLink as apiFailLink,
+  restoreLink as apiRestoreLink,
+  failSwitch as apiFailSwitch,
+  restoreSwitch as apiRestoreSwitch,
+  getMetrics as apiGetMetrics,
+} from "./api";
+import PacketEdge from "./components/PacketEdge";
+import MetricsDashboard from "./components/MetricsDashboard";
+
+const EDGE_TYPES = {
+  packetEdge: PacketEdge,
+};
+
+const NODE_COLORS = {
+  host: "#164e63",
+  switch: "#5b21b6",
+  router: "#9a3412",
+};
+
+const NODE_PLACEMENT = {
+  startX: 40,
+  startY: 40,
+  stepX: 165,
+  stepY: 95,
+  columns: 5,
+  minClearanceX: 140,
+  minClearanceY: 82,
+};
+
+const getChangeList = (changes) => {
+  if (Array.isArray(changes)) return changes;
+  if (changes && typeof changes.toArray === "function") {
+    return changes.toArray();
+  }
+  return [];
+};
+
+const hasPositionCollision = (candidate, existingNodes) =>
+  existingNodes.some(
+    (node) =>
+      Math.abs((node.position?.x ?? 0) - candidate.x) <
+        NODE_PLACEMENT.minClearanceX &&
+      Math.abs((node.position?.y ?? 0) - candidate.y) <
+        NODE_PLACEMENT.minClearanceY
+  );
+
+const findNextAvailablePosition = (existingNodes) => {
+  const maxRows = 20;
+
+  for (let row = 0; row < maxRows; row += 1) {
+    for (let col = 0; col < NODE_PLACEMENT.columns; col += 1) {
+      const candidate = {
+        x: NODE_PLACEMENT.startX + col * NODE_PLACEMENT.stepX,
+        y: NODE_PLACEMENT.startY + row * NODE_PLACEMENT.stepY,
+      };
+
+      if (!hasPositionCollision(candidate, existingNodes)) {
+        return candidate;
+      }
+    }
+  }
+
+  return {
+    x: NODE_PLACEMENT.startX + (existingNodes.length % NODE_PLACEMENT.columns) * NODE_PLACEMENT.stepX,
+    y: NODE_PLACEMENT.startY + Math.floor(existingNodes.length / NODE_PLACEMENT.columns) * NODE_PLACEMENT.stepY,
+  };
+};
+
 let nodeCounters = {
   host: 1,
   switch: 1,
   router: 1,
+};
+
+const makeEdgeKey = (a, b) => [a, b].sort().join("::");
+
+const getNodeType = (node) => node.data?.nodeType || node.id.split("-")[0];
+
+const getNodeBaseLabel = (node) => node.data?.baseLabel || node.data?.label || node.id;
+
+const buildNodeStyle = (type, status = "up") => {
+  if (status === "down") {
+    return {
+      background: "#7f1d1d",
+      color: "#fecaca",
+      border: "2px dashed #ef4444",
+      borderRadius: "10px",
+      padding: "15px",
+      width: 118,
+      textAlign: "center",
+      opacity: 0.82,
+    };
+  }
+
+  return {
+    background: NODE_COLORS[type] || NODE_COLORS.host,
+    color: "#ffffff",
+    border: "1px solid #a78bfa",
+    borderRadius: "10px",
+    padding: "15px",
+    width: 118,
+    textAlign: "center",
+    opacity: 1,
+  };
+};
+
+const buildEdgeStyle = (isDown, isOnRoute) => {
+  if (isDown) {
+    return {
+      stroke: "#ef4444",
+      strokeWidth: 2.5,
+      strokeDasharray: "6 4",
+      opacity: 0.85,
+    };
+  }
+
+  if (isOnRoute) {
+    return {
+      stroke: "#22c55e",
+      strokeWidth: 4,
+      opacity: 1,
+    };
+  }
+
+  return {
+    stroke: "#64748b",
+    strokeWidth: 1.5,
+    opacity: 1,
+  };
+};
+
+const findRouteHop = (path, edgeSource, edgeTarget) => {
+  if (!path || path.length < 2) return null;
+
+  for (let i = 0; i < path.length - 1; i += 1) {
+    if (path[i] === edgeSource && path[i + 1] === edgeTarget) {
+      return { hopIndex: i, reverseDirection: false };
+    }
+    if (path[i] === edgeTarget && path[i + 1] === edgeSource) {
+      return { hopIndex: i, reverseDirection: true };
+    }
+  }
+
+  return null;
 };
 
 function App() {
@@ -28,37 +171,241 @@ function App() {
   const [source, setSource] = useState("");
   const [destination, setDestination] = useState("");
 
+  const [selectedLinkKey, setSelectedLinkKey] = useState("");
+  const [selectedSwitchId, setSelectedSwitchId] = useState("");
+
   const [routeResult, setRouteResult] = useState(null);
   const [availableRoutes, setAvailableRoutes] = useState([]);
+  const [activePath, setActivePath] = useState(null);
+  const [packetAnimationEnabled, setPacketAnimationEnabled] = useState(true);
+
+  const [metrics, setMetrics] = useState(null);
+  const [statusMessage, setStatusMessage] = useState(null);
+  const [topologyDirty, setTopologyDirty] = useState(false);
   const [isClearing, setIsClearing] = useState(false);
-  // Highlight the selected route on the network canvas
-  const highlightRoute = (path) => {
+  const [isSimulating, setIsSimulating] = useState(false);
 
-    setEdges((currentEdges) =>
-      currentEdges.map((edge) => {
-        const isOnRoute = path.some(
-          (nodeId, index) =>
-            index < path.length - 1 &&
-            (
-              (edge.source === nodeId &&
-                edge.target === path[index + 1]) ||
-              (edge.target === nodeId &&
-                edge.source === path[index + 1])
-            )
-        );
+  const getNodeLabel = useCallback(
+    (nodeId) => {
+      const node = nodes.find((item) => item.id === nodeId);
+      return node ? getNodeBaseLabel(node) : nodeId;
+    },
+    [nodes]
+  );
 
-        return {
-          ...edge,
-          animated: isOnRoute,
-          style: {
-            stroke: isOnRoute ? "#22c55e" : "#64748b",
-            strokeWidth: isOnRoute ? 4 : 1.5,
-          },
-        };
-      })
-    );
+  const showStatus = (text, tone = "info") => {
+    setStatusMessage({ text, tone });
   };
-  // Calculate shortest route
+
+  const applyVisualState = useCallback(
+    (path, failedLinkSet, failedSwitchSet, animatePacket) => {
+      setNodes((currentNodes) =>
+        currentNodes.map((node) => {
+          const type = getNodeType(node);
+          const baseLabel = getNodeBaseLabel(node);
+          const isDown = failedSwitchSet.has(node.id);
+          const status = isDown ? "down" : "up";
+
+          return {
+            ...node,
+            data: {
+              ...node.data,
+              nodeType: type,
+              baseLabel,
+              status,
+              label: isDown ? `${baseLabel} (DOWN)` : baseLabel,
+            },
+            style: buildNodeStyle(type, status),
+          };
+        })
+      );
+
+      setEdges((currentEdges) =>
+        currentEdges.map((edge) => {
+          const linkIsDown =
+            failedLinkSet.has(makeEdgeKey(edge.source, edge.target)) ||
+            failedSwitchSet.has(edge.source) ||
+            failedSwitchSet.has(edge.target);
+          const explicitDown = failedLinkSet.has(
+            makeEdgeKey(edge.source, edge.target)
+          );
+          const hopInfo = linkIsDown
+            ? null
+            : findRouteHop(path, edge.source, edge.target);
+          const isOnRoute = Boolean(hopInfo);
+          const status = explicitDown ? "down" : "up";
+
+          return {
+            ...edge,
+            type: "packetEdge",
+            animated: false,
+            style: buildEdgeStyle(linkIsDown, isOnRoute),
+            data: {
+              ...edge.data,
+              weight: edge.data?.weight ?? 1,
+              status,
+              isOnRoute,
+              animatePacket: animatePacket && isOnRoute,
+              hopIndex: hopInfo?.hopIndex ?? 0,
+              reverseDirection: hopInfo?.reverseDirection ?? false,
+            },
+          };
+        })
+      );
+    },
+    [setEdges, setNodes]
+  );
+
+  const refreshMetrics = useCallback(async () => {
+    try {
+      const response = await apiGetMetrics();
+      setMetrics(response.data);
+      return response.data;
+    } catch (error) {
+      console.error("Failed to fetch metrics:", error);
+      return null;
+    }
+  }, []);
+
+  useEffect(() => {
+    let active = true;
+
+    apiGetMetrics()
+      .then((response) => {
+        if (active) {
+          setMetrics(response.data);
+        }
+      })
+      .catch((error) => {
+        console.error("Failed to fetch initial metrics:", error);
+      });
+
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  // Keep edge packet animation in sync when toggle changes
+  useEffect(() => {
+    setEdges((currentEdges) =>
+      currentEdges.map((edge) => ({
+        ...edge,
+        data: {
+          ...edge.data,
+          animatePacket: packetAnimationEnabled && Boolean(edge.data?.isOnRoute),
+        },
+      }))
+    );
+  }, [packetAnimationEnabled, setEdges]);
+
+  const getFailureSetsFromMetrics = (metricsData) => {
+    const failedSwitches = new Set(
+      metricsData?.topology_summary?.failed_switches || []
+    );
+    const failedLinks = new Set(
+      (metricsData?.topology_summary?.failed_links || []).map((link) =>
+        makeEdgeKey(link.source, link.target)
+      )
+    );
+    return { failedLinks, failedSwitches };
+  };
+
+  // Highlight a selected route without clearing current failure visuals
+  const highlightRoute = useCallback(
+    (path) => {
+      setActivePath(path);
+
+      const { failedLinks, failedSwitches } =
+        getFailureSetsFromMetrics(metrics);
+
+      applyVisualState(path, failedLinks, failedSwitches, packetAnimationEnabled);
+    },
+    [applyVisualState, metrics, packetAnimationEnabled]
+  );
+
+  const syncTopology = async () => {
+    const response = await apiSaveTopology({
+      nodes: nodes.map((node) => ({
+        id: node.id,
+        type: getNodeType(node),
+        label: getNodeBaseLabel(node),
+      })),
+      edges: edges.map((edge) => ({
+        source: edge.source,
+        target: edge.target,
+        weight: edge.data?.weight ?? 1,
+      })),
+    });
+
+    setTopologyDirty(false);
+    applyVisualState(null, new Set(), new Set(), packetAnimationEnabled);
+    setActivePath(null);
+    await refreshMetrics();
+    return response;
+  };
+
+  // Only sync topology to backend when graph structure/weights actually changed
+  const ensureTopologySynced = async () => {
+    if (!topologyDirty) {
+      return;
+    }
+
+    const hasFailures =
+      (metrics?.topology_summary?.failed_link_count ?? 0) > 0 ||
+      (metrics?.topology_summary?.failed_switch_count ?? 0) > 0;
+
+    if (hasFailures) {
+      showStatus(
+        "Topology changes were saved to the backend, resetting prior simulated failures.",
+        "warning"
+      );
+    }
+
+    await syncTopology();
+  };
+
+  // Wrap React Flow change handlers to track structural edits
+  // (@xyflow/react v13 passes a Changeset object rather than a plain array)
+  const handleNodesChange = useCallback(
+    (changes) => {
+      const removedIds = getChangeList(changes)
+        .filter((change) => change.type === "remove")
+        .map((change) => change.id);
+
+      if (removedIds.length > 0) {
+        setTopologyDirty(true);
+        setRouteResult(null);
+        setAvailableRoutes([]);
+        setActivePath(null);
+        if (removedIds.includes(source)) setSource("");
+        if (removedIds.includes(destination)) setDestination("");
+        if (removedIds.includes(selectedSwitchId)) setSelectedSwitchId("");
+      }
+
+      onNodesChange(changes);
+    },
+    [destination, onNodesChange, selectedSwitchId, source]
+  );
+
+  const handleEdgesChange = useCallback(
+    (changes) => {
+      const hasRemoval = getChangeList(changes).some(
+        (change) => change.type === "remove"
+      );
+
+      if (hasRemoval) {
+        setTopologyDirty(true);
+        setRouteResult(null);
+        setAvailableRoutes([]);
+        setActivePath(null);
+      }
+
+      onEdgesChange(changes);
+    },
+    [onEdgesChange]
+  );
+
+  // Calculate shortest route (preserves active failure states when topology is unchanged)
   const calculateRoute = async () => {
     if (!source || !destination) {
       alert("Please select both source and destination nodes!");
@@ -71,22 +418,39 @@ function App() {
     }
 
     try {
-      await syncTopology();
-      const response = await axios.post(
-        "http://localhost:5000/api/route",
-        { source, destination }
-      );
+      await ensureTopologySynced();
+      const response = await calculateShortestRoute(source, destination);
+      const updatedMetrics = await refreshMetrics();
+      const { failedLinks, failedSwitches } =
+        getFailureSetsFromMetrics(updatedMetrics);
 
       setRouteResult(response.data);
-      highlightRoute(response.data.path);
+      setActivePath(response.data.path);
+      applyVisualState(
+        response.data.path,
+        failedLinks,
+        failedSwitches,
+        packetAnimationEnabled
+      );
+      showStatus(
+        `Shortest route calculated (Cost: ${response.data.total_cost}, Hops: ${response.data.hops}).`,
+        "success"
+      );
     } catch (error) {
       console.error("Routing error:", error);
 
-      setRouteResult({
-        error:
-          error.response?.data?.error ||
-          "Unable to calculate route. Check backend connection.",
-      });
+      setActivePath(null);
+      const updatedMetrics = await refreshMetrics();
+      const { failedLinks, failedSwitches } =
+        getFailureSetsFromMetrics(updatedMetrics);
+      applyVisualState(null, failedLinks, failedSwitches, packetAnimationEnabled);
+
+      const message =
+        error.response?.data?.error ||
+        "Unable to calculate route. Check backend connection.";
+
+      setRouteResult({ error: message });
+      showStatus(message, "error");
     }
   };
 
@@ -103,62 +467,31 @@ function App() {
     }
 
     try {
-      await syncTopology();
-      const response = await axios.post(
-        "http://localhost:5000/api/routes",
-        { source, destination }
-      );
+      await ensureTopologySynced();
+      const response = await calculateAlternativeRoutes(source, destination);
 
       setAvailableRoutes(response.data.routes);
+      showStatus(
+        `Found ${response.data.routes.length} available route(s).`,
+        "info"
+      );
     } catch (error) {
       console.error("Alternative routing error:", error);
 
       setAvailableRoutes([]);
 
-      alert(
+      const message =
         error.response?.data?.error ||
-        "Unable to calculate alternative routes."
-      );
+        "Unable to calculate alternative routes.";
+      showStatus(message, "error");
+      alert(message);
     }
   };
 
-    // Connect nodes with custom link weight
-    const onConnect = useCallback(
-      (connection) => {
-        const input = prompt("Enter link cost (positive number):", "1");
-
-        if (input === null) return;
-
-        const weight = Number(input);
-
-        if (!Number.isFinite(weight) || weight <= 0) {
-          alert("Please enter a valid positive number!");
-          return;
-        }
-
-        setEdges((eds) =>
-          addEdge(
-            {
-              ...connection,
-              label: `Cost: ${weight}`,
-              data: { weight },
-            },
-            eds
-          )
-        );
-      },
-      [setEdges]
-    );
-    // Edit an existing link's cost
-    const editLinkWeight = (edgeId) => {
-      const edge = edges.find((item) => item.id === edgeId);
-
-      if (!edge) return;
-
-      const input = prompt(
-        "Enter new link cost:",
-        String(edge.data?.weight || 1)
-      );
+  // Connect nodes with custom link weight
+  const onConnect = useCallback(
+    (connection) => {
+      const input = prompt("Enter link cost (positive number):", "1");
 
       if (input === null) return;
 
@@ -169,19 +502,70 @@ function App() {
         return;
       }
 
-      setEdges((currentEdges) =>
-        currentEdges.map((item) =>
-          item.id === edgeId
-            ? {
-                ...item,
-                label: `Cost: ${weight}`,
-                data: { ...item.data, weight },
-              }
-            : item
+      setEdges((eds) =>
+        addEdge(
+          {
+            ...connection,
+            type: "packetEdge",
+            style: buildEdgeStyle(false, false),
+            data: {
+              weight,
+              status: "up",
+              isOnRoute: false,
+              animatePacket: false,
+              hopIndex: 0,
+              reverseDirection: false,
+            },
+          },
+          eds
         )
       );
-    };
-  // Add network nodes
+      setTopologyDirty(true);
+      setRouteResult(null);
+      setAvailableRoutes([]);
+      setActivePath(null);
+    },
+    [setEdges]
+  );
+
+  // Edit an existing link's cost
+  const editLinkWeight = (edgeId) => {
+    const edge = edges.find((item) => item.id === edgeId);
+
+    if (!edge) return;
+
+    const input = prompt(
+      "Enter new link cost:",
+      String(edge.data?.weight || 1)
+    );
+
+    if (input === null) return;
+
+    const weight = Number(input);
+
+    if (!Number.isFinite(weight) || weight <= 0) {
+      alert("Please enter a valid positive number!");
+      return;
+    }
+
+    setEdges((currentEdges) =>
+      currentEdges.map((item) =>
+        item.id === edgeId
+          ? {
+              ...item,
+              data: { ...item.data, weight },
+            }
+          : item
+      )
+    );
+    setTopologyDirty(true);
+    setRouteResult(null);
+    setAvailableRoutes([]);
+    setActivePath(null);
+    showStatus("Link cost updated. Click Save Topology or Calculate Route to sync.", "info");
+  };
+
+  // Add network nodes with collision-aware placement
   const addNetworkNode = (type) => {
     if (nodes.length >= 40) {
       alert("Maximum limit of 40 network nodes reached!");
@@ -196,64 +580,58 @@ function App() {
 
     const count = nodeCounters[type]++;
     const id = `${type}-${count}`;
+    const baseLabel = `${labels[type]} ${count}`;
 
-    const newNode = {
-      id,
-      position: {
-        x: 150 + Math.random() * 350,
-        y: 100 + Math.random() * 250,
-      },
-      data: {
-        label: `${labels[type]} ${count}`,
-      },
-      style: {
-        background:
-          type === "host"
-            ? "#164e63"
-            : type === "switch"
-            ? "#5b21b6"
-            : "#9a3412",
-        color: "#ffffff",
-        border: "1px solid #a78bfa",
-        borderRadius: "10px",
-        padding: "15px",
-        width: 110,
-        textAlign: "center",
-      },
-    };
-
-    setNodes((nds) => [...nds, newNode]);
-  };
-
-  const syncTopology = async () => {
-    return axios.post(
-      "http://localhost:5000/api/topology",
-      {
-        nodes: nodes.map((node) => ({
-          id: node.id,
-          type: node.id.split("-")[0],
-          label: node.data.label,
-        })),
-        edges: edges.map((edge) => ({
-          source: edge.source,
-          target: edge.target,
-          weight: edge.data?.weight ?? 1,
-        })),
+    setNodes((currentNodes) => {
+      if (currentNodes.length >= 40) {
+        return currentNodes;
       }
-    );
+
+      const position = findNextAvailablePosition(currentNodes);
+
+      const newNode = {
+        id,
+        position,
+        draggable: true,
+        data: {
+          label: baseLabel,
+          baseLabel,
+          nodeType: type,
+          status: "up",
+        },
+        style: buildNodeStyle(type, "up"),
+      };
+
+      return [...currentNodes, newNode];
+    });
+    setTopologyDirty(true);
   };
 
   // Save topology
   const saveTopology = async () => {
+    const hasFailures =
+      (metrics?.topology_summary?.failed_link_count ?? 0) > 0 ||
+      (metrics?.topology_summary?.failed_switch_count ?? 0) > 0;
+
+    if (hasFailures) {
+      const confirmed = window.confirm(
+        "Saving replaces the backend topology and resets all simulated link/switch failures and event history. Continue?"
+      );
+      if (!confirmed) return;
+    }
+
     try {
       const response = await syncTopology();
-      alert(response.data.message);
+      setRouteResult(null);
+      setAvailableRoutes([]);
+      showStatus(response.data.message, "success");
     } catch (error) {
       console.error("Error saving topology:", error);
-      alert(
+      const message =
         error.response?.data?.error ||
-        "Could not save topology. Check backend connection."
-      );
+        "Could not save topology. Check backend connection.";
+      showStatus(message, "error");
+      alert(message);
     }
   };
 
@@ -262,13 +640,14 @@ function App() {
     setIsClearing(true);
 
     try {
-      await axios.delete("http://localhost:5000/api/topology");
+      await apiClearTopology();
     } catch (error) {
       console.error("Error clearing topology:", error);
-      alert(
+      const message =
         error.response?.data?.error ||
-        "Could not clear topology from the backend."
-      );
+        "Could not clear topology from the backend.";
+      showStatus(message, "error");
+      alert(message);
       return;
     } finally {
       setIsClearing(false);
@@ -279,9 +658,15 @@ function App() {
 
     setSource("");
     setDestination("");
+    setSelectedLinkKey("");
+    setSelectedSwitchId("");
 
     setRouteResult(null);
     setAvailableRoutes([]);
+    setActivePath(null);
+    setTopologyDirty(false);
+    await refreshMetrics();
+    showStatus("Topology and simulation state cleared.", "info");
 
     nodeCounters = {
       host: 1,
@@ -290,40 +675,144 @@ function App() {
     };
   };
 
+  const applySimulationResponse = async (data, fallbackMessage) => {
+    const updatedMetrics = await refreshMetrics();
+    const { failedLinks, failedSwitches } =
+      getFailureSetsFromMetrics(updatedMetrics);
+
+    let nextPath = activePath;
+
+    if (data.route_lost) {
+      nextPath = null;
+      setActivePath(null);
+      setRouteResult({
+        error: "Route lost: no alternative path exists between the selected nodes.",
+      });
+      setAvailableRoutes([]);
+      showStatus(
+        `${data.message}. No alternative route exists (route unreachable).`,
+        "error"
+      );
+    } else if (data.rerouted && data.active_route?.path) {
+      nextPath = data.active_route.path;
+      setActivePath(nextPath);
+      setRouteResult({
+        source: data.active_route.source,
+        destination: data.active_route.destination,
+        path: data.active_route.path,
+        total_cost: data.active_route.total_cost,
+        hops: data.active_route.hops,
+      });
+      showStatus(
+        `Automatically rerouted! New path cost: ${data.active_route.total_cost}, hops: ${data.active_route.hops}.`,
+        "warning"
+      );
+    } else {
+      showStatus(data.message || fallbackMessage, "info");
+    }
+
+    applyVisualState(nextPath, failedLinks, failedSwitches, packetAnimationEnabled);
+  };
+
+  const handleLinkAction = async (action) => {
+    const edge = edges.find(
+      (item) => makeEdgeKey(item.source, item.target) === selectedLinkKey
+    );
+
+    if (!edge) {
+      showStatus("Please select a link to fail or restore.", "error");
+      return;
+    }
+
+    setIsSimulating(true);
+    try {
+      await ensureTopologySynced();
+      const response =
+        action === "fail"
+          ? await apiFailLink(edge.source, edge.target)
+          : await apiRestoreLink(edge.source, edge.target);
+
+      await applySimulationResponse(
+        response.data,
+        `Link ${action === "fail" ? "failed" : "restored"}.`
+      );
+    } catch (error) {
+      console.error(`Link ${action} error:`, error);
+      showStatus(
+        error.response?.data?.error || `Failed to ${action} link.`,
+        "error"
+      );
+    } finally {
+      setIsSimulating(false);
+    }
+  };
+
+  const handleSwitchAction = async (action) => {
+    if (!selectedSwitchId) {
+      showStatus("Please select a switch to fail or restore.", "error");
+      return;
+    }
+
+    setIsSimulating(true);
+    try {
+      await ensureTopologySynced();
+      const response =
+        action === "fail"
+          ? await apiFailSwitch(selectedSwitchId)
+          : await apiRestoreSwitch(selectedSwitchId);
+
+      await applySimulationResponse(
+        response.data,
+        `Switch ${action === "fail" ? "failed" : "restored"}.`
+      );
+    } catch (error) {
+      console.error(`Switch ${action} error:`, error);
+      showStatus(
+        error.response?.data?.error || `Failed to ${action} switch.`,
+        "error"
+      );
+    } finally {
+      setIsSimulating(false);
+    }
+  };
+
+  const switchNodes = nodes.filter((node) => getNodeType(node) === "switch");
+  const isBusy = isClearing || isSimulating;
+
   return (
     <div className="app-container">
-
       <header className="topbar">
         <div>
           <h1>SDN Routing Simulator</h1>
-          <p>Interactive Network Topology Designer</p>
+          <p>Interactive Network Topology Designer &amp; Failure Simulator</p>
         </div>
 
-        <div className="status">
-          <span className="status-dot"></span>
-          Network Designer
+        <div className="topbar-badges">
+          {topologyDirty && (
+            <span className="unsaved-badge">Unsaved Changes</span>
+          )}
+          <div className="status">
+            <span className="status-dot"></span>
+            Graph Simulation Mode
+          </div>
         </div>
       </header>
 
       <div className="workspace">
-
         <aside className="sidebar">
-
           <h2>Network Nodes</h2>
 
-          <p className="sidebar-description">
-            Add devices to your network
-          </p>
+          <p className="sidebar-description">Add devices to your network</p>
 
-          <button disabled={isClearing} onClick={() => addNetworkNode("host")}>
+          <button disabled={isBusy} onClick={() => addNetworkNode("host")}>
             + Add Host
           </button>
 
-          <button disabled={isClearing} onClick={() => addNetworkNode("switch")}>
+          <button disabled={isBusy} onClick={() => addNetworkNode("switch")}>
             + Add Switch
           </button>
 
-          <button disabled={isClearing} onClick={() => addNetworkNode("router")}>
+          <button disabled={isBusy} onClick={() => addNetworkNode("router")}>
             + Add Router
           </button>
 
@@ -341,77 +830,107 @@ function App() {
             <strong>{edges.length}</strong>
           </div>
 
-          <button disabled={isClearing} onClick={saveTopology}>
+          <button disabled={isBusy} onClick={saveTopology}>
             Save Topology
           </button>
 
           <button
             className="clear-button"
-            disabled={isClearing}
+            disabled={isBusy}
             onClick={clearTopology}
           >
             Clear Topology
           </button>
-
         </aside>
 
         <main className="canvas-section">
-
           <div className="routing-panel">
-
             <h3>Shortest Path Routing</h3>
 
-            <label>Source Node</label>
+            <div className="routing-controls">
+              <div className="routing-field">
+                <label htmlFor="route-source">Source Node</label>
+                <select
+                  id="route-source"
+                  value={source}
+                  onChange={(e) => {
+                    setSource(e.target.value);
+                    setRouteResult(null);
+                    setAvailableRoutes([]);
+                  }}
+                >
+                  <option value="">Select Source</option>
 
-            <select
-              value={source}
-              onChange={(e) => {
-                setSource(e.target.value);
-                setRouteResult(null);
-                setAvailableRoutes([]);
-              }}
-            >
-              <option value="">Select Source</option>
+                  {nodes.map((node) => (
+                    <option key={node.id} value={node.id}>
+                      {getNodeBaseLabel(node)}
+                      {node.data?.status === "down" ? " (DOWN)" : ""}
+                    </option>
+                  ))}
+                </select>
+              </div>
 
-              {nodes.map((node) => (
-                <option key={node.id} value={node.id}>
-                  {node.data.label}
-                </option>
-              ))}
-            </select>
+              <div className="routing-field">
+                <label htmlFor="route-destination">Destination Node</label>
+                <select
+                  id="route-destination"
+                  value={destination}
+                  onChange={(e) => {
+                    setDestination(e.target.value);
+                    setRouteResult(null);
+                    setAvailableRoutes([]);
+                  }}
+                >
+                  <option value="">Select Destination</option>
 
-            <label>Destination Node</label>
+                  {nodes.map((node) => (
+                    <option key={node.id} value={node.id}>
+                      {getNodeBaseLabel(node)}
+                      {node.data?.status === "down" ? " (DOWN)" : ""}
+                    </option>
+                  ))}
+                </select>
+              </div>
 
-            <select
-              value={destination}
-              onChange={(e) => {
-                setDestination(e.target.value);
-                setRouteResult(null);
-                setAvailableRoutes([]);
-              }}
-            >
-              <option value="">Select Destination</option>
+              <div className="routing-actions">
+                <button disabled={isBusy} onClick={calculateRoute}>
+                  Calculate Shortest Route
+                </button>
 
-              {nodes.map((node) => (
-                <option key={node.id} value={node.id}>
-                  {node.data.label}
-                </option>
-              ))}
-            </select>
+                <button disabled={isBusy} onClick={calculateMultipleRoutes}>
+                  Find Alternative Routes
+                </button>
 
-            <button disabled={isClearing} onClick={calculateRoute}>
-              Calculate Shortest Route
-            </button>
+                <button
+                  type="button"
+                  className="secondary-button"
+                  onClick={() => setPacketAnimationEnabled((prev) => !prev)}
+                >
+                  {packetAnimationEnabled
+                    ? "Pause Packet Animation"
+                    : "Start Packet Animation"}
+                </button>
+              </div>
+            </div>
 
-            <button disabled={isClearing} onClick={calculateMultipleRoutes}>
-              Find Alternative Routes
-            </button>
+            <p className="animation-note">
+              Packet animation is a visual simulation along the computed route,
+              not actual network packet transmission.
+            </p>
+
+            {statusMessage && (
+              <div className={`status-banner banner-${statusMessage.tone}`}>
+                {statusMessage.text}
+              </div>
+            )}
 
             {/* Shortest route result */}
-
             {routeResult && (
-              <div className="route-result">
-
+              <div
+                className={`route-result ${
+                  routeResult.error ? "route-result-error" : ""
+                }`}
+              >
                 {routeResult.error ? (
                   <p>{routeResult.error}</p>
                 ) : (
@@ -421,81 +940,136 @@ function App() {
                     <p>
                       <strong>Path:</strong>{" "}
                       {routeResult.path
-                        .map(
-                          (id) =>
-                            nodes.find(
-                              (node) => node.id === id
-                            )?.data.label || id
-                        )
+                        .map((id) => getNodeLabel(id))
                         .join(" → ")}
                     </p>
 
                     <p>
-                      <strong>Total Cost:</strong>{" "}
-                      {routeResult.total_cost}
+                      <strong>Total Cost:</strong> {routeResult.total_cost}
                     </p>
 
                     <p>
-                      <strong>Hops:</strong>{" "}
-                      {routeResult.hops}
+                      <strong>Hops:</strong> {routeResult.hops}
                     </p>
                   </>
                 )}
-
               </div>
             )}
 
             {/* Alternative routes result */}
-
             {availableRoutes.length > 0 && (
               <div className="route-result">
-
                 <h4>Available Alternative Routes</h4>
 
                 {availableRoutes.map((route, index) => (
                   <div key={index}>
-
                     <p>
                       <strong>Route {index + 1}:</strong>{" "}
-                      {route.path
-                        .map(
-                          (id) =>
-                            nodes.find(
-                              (node) => node.id === id
-                            )?.data.label || id
-                        )
-                        .join(" → ")}
+                      {route.path.map((id) => getNodeLabel(id)).join(" → ")}
                     </p>
 
                     <p>
-                      <strong>Total Cost:</strong>{" "}
-                      {route.total_cost}
+                      <strong>Total Cost:</strong> {route.total_cost}
                     </p>
 
                     <p>
-                      <strong>Hops:</strong>{" "}
-                      {route.hops}
+                      <strong>Hops:</strong> {route.hops}
                     </p>
                     <button onClick={() => highlightRoute(route.path)}>
-  Highlight This Route
-</button>
+                      Highlight This Route
+                    </button>
 
                     <hr />
-
                   </div>
                 ))}
-
               </div>
             )}
+          </div>
 
+          <div className="simulation-panel">
+            <h3>Failure &amp; Recovery Simulation</h3>
+
+            <div className="simulation-controls">
+              <div className="control-group">
+                <label>Link</label>
+                <select
+                  value={selectedLinkKey}
+                  onChange={(e) => setSelectedLinkKey(e.target.value)}
+                >
+                  <option value="">Select Link</option>
+                  {edges.map((edge) => {
+                    const key = makeEdgeKey(edge.source, edge.target);
+                    const statusLabel =
+                      edge.data?.status === "down" ? "DOWN" : "UP";
+                    return (
+                      <option key={key} value={key}>
+                        {getNodeLabel(edge.source)} ↔ {getNodeLabel(edge.target)}{" "}
+                        (Cost: {edge.data?.weight ?? 1}) [{statusLabel}]
+                      </option>
+                    );
+                  })}
+                </select>
+                <button
+                  type="button"
+                  className="danger-button"
+                  disabled={isBusy || !selectedLinkKey}
+                  onClick={() => handleLinkAction("fail")}
+                >
+                  Fail Link
+                </button>
+                <button
+                  type="button"
+                  className="restore-button"
+                  disabled={isBusy || !selectedLinkKey}
+                  onClick={() => handleLinkAction("restore")}
+                >
+                  Restore Link
+                </button>
+              </div>
+
+              <div className="control-group">
+                <label>Switch</label>
+                <select
+                  value={selectedSwitchId}
+                  onChange={(e) => setSelectedSwitchId(e.target.value)}
+                >
+                  <option value="">Select Switch</option>
+                  {switchNodes.map((node) => {
+                    const statusLabel =
+                      node.data?.status === "down" ? "DOWN" : "UP";
+                    return (
+                      <option key={node.id} value={node.id}>
+                        {getNodeBaseLabel(node)} [{statusLabel}]
+                      </option>
+                    );
+                  })}
+                </select>
+                <button
+                  type="button"
+                  className="danger-button"
+                  disabled={isBusy || !selectedSwitchId}
+                  onClick={() => handleSwitchAction("fail")}
+                >
+                  Fail Switch
+                </button>
+                <button
+                  type="button"
+                  className="restore-button"
+                  disabled={isBusy || !selectedSwitchId}
+                  onClick={() => handleSwitchAction("restore")}
+                >
+                  Restore Switch
+                </button>
+              </div>
+            </div>
           </div>
 
           <div className="canvas-header">
             <div>
               <h2>Network Canvas</h2>
-
               <p>
-                Add devices and connect them by dragging between handles.
+                Add devices, connect them by dragging between handles, and
+                double-click any link to edit its cost.
               </p>
             </div>
           </div>
@@ -504,33 +1078,38 @@ function App() {
             className="flow-container"
             style={{ pointerEvents: isClearing ? "none" : "auto" }}
           >
-
             <ReactFlow
               nodes={nodes}
               edges={edges}
+              edgeTypes={EDGE_TYPES}
               onEdgeDoubleClick={(_, edge) => editLinkWeight(edge.id)}
               defaultEdgeOptions={{
-  type: "default",
-  labelStyle: { fill: "#ffffff", fontWeight: 600 },
-  labelBgStyle: { fill: "#171923" },
-}}
-              onNodesChange={onNodesChange}
-              onEdgesChange={onEdgesChange}
+                type: "packetEdge",
+              }}
+              onNodesChange={handleNodesChange}
+              onEdgesChange={handleEdgesChange}
               onConnect={onConnect}
+              nodesDraggable={true}
+              nodesConnectable={true}
+              elementsSelectable={true}
+              selectionOnDrag={false}
               deleteKeyCode="Backspace"
               fitView
+              fitViewOptions={{ padding: 0.2 }}
             >
               <Background color="#444" gap={20} />
               <Controls />
               <MiniMap />
             </ReactFlow>
-
           </div>
 
+          <MetricsDashboard
+            metrics={metrics}
+            getNodeLabel={getNodeLabel}
+            onRefresh={refreshMetrics}
+          />
         </main>
-
       </div>
-
     </div>
   );
 }
