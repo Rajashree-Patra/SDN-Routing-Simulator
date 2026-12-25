@@ -286,10 +286,41 @@ class SDNLearningSwitchControllerTests(unittest.TestCase):
             )
             self.assertEqual(code, 200)
             self.assertEqual(cleared["cleared_routes"], ["10.0.0.1->10.0.0.2"])
+
+            # Verify events endpoint records switch connection
+            code, events_body = make_api_request(f"{base_url}/events", token=token)
+            self.assertEqual(code, 200)
+            self.assertTrue(
+                any(ev["type"] == "switch_connected" for ev in events_body["events"])
+            )
         finally:
             server.shutdown()
             server.server_close()
             thread.join(timeout=2)
+
+    def test_port_status_handler_records_link_down_event(self):
+        dp = build_fake_datapath(dpid=1)
+        desc = SimpleNamespace(
+            port_no=2,
+            name=b"s1-eth2",
+            state=ofproto_v1_3.OFPPS_LINK_DOWN,
+            config=0,
+        )
+        ev = SimpleNamespace(
+            msg=SimpleNamespace(
+                datapath=dp,
+                reason=ofproto_v1_3.OFPPR_MODIFY,
+                desc=desc,
+            )
+        )
+        self.controller.port_status_handler(ev)
+
+        self.assertEqual(len(self.controller.openflow_events), 1)
+        recorded = self.controller.openflow_events[0]
+        self.assertEqual(recorded["type"], "port_status")
+        self.assertEqual(recorded["details"]["port_no"], 2)
+        self.assertEqual(recorded["details"]["name"], "s1-eth2")
+        self.assertTrue(recorded["details"]["link_down"])
 
 
 if __name__ == "__main__":

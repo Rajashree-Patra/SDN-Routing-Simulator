@@ -373,6 +373,26 @@ def _default_topology_inspector(net, spec):
     return introspect_network(net, spec)
 
 
+def _default_ovs_controller_toggler(switch_mn_name, action, controller_ip, controller_port):
+    """Disconnect or reconnect an OVS bridge from/to its remote OpenFlow controller."""
+    if action == "disconnect":
+        res = _run_cmd(["ovs-vsctl", "del-controller", switch_mn_name])
+    elif action == "connect":
+        res = _run_cmd([
+            "ovs-vsctl",
+            "set-controller",
+            switch_mn_name,
+            f"tcp:{controller_ip}:{controller_port}",
+        ])
+    else:
+        raise ValueError(f"Unsupported OVS controller action: {action}")
+
+    if res.returncode != 0:
+        raise RuntimeError(
+            f"ovs-vsctl {action} failed for {switch_mn_name}: {res.stderr.strip()}"
+        )
+
+
 def _default_network_factory(spec):
     """Build and start a real Mininet network from a validated spec."""
     from mininet.link import TCLink
@@ -449,6 +469,7 @@ class MininetBridgeManager:
         switch_waiter=_default_wait_switches,
         topology_inspector=_default_topology_inspector,
         flow_collector=_default_switch_flow_collector,
+        ovs_controller_toggler=_default_ovs_controller_toggler,
     ):
         self.controller_ip = controller_ip
         self.controller_port = controller_port
@@ -457,6 +478,7 @@ class MininetBridgeManager:
         self._switch_waiter = switch_waiter
         self._topology_inspector = topology_inspector
         self._flow_collector = flow_collector
+        self._ovs_controller_toggler = ovs_controller_toggler
 
         self._lock = threading.Lock()
         self._net = None
@@ -464,6 +486,8 @@ class MininetBridgeManager:
         self._active_spec = None
         self._live_topology = None
         self._connected_switches = []
+        self._failed_links = set()  # set of frozenset((id_a, id_b))
+        self._failed_switches = set()  # set of switch_id
         self._started_at = None
         self._started_monotonic = None
         self._last_error = None
@@ -478,7 +502,34 @@ class MininetBridgeManager:
             spec = self._active_spec
             live = self._live_topology
             hosts = list(live["hosts"]) if live else (list(spec["hosts"]) if spec else [])
-            inter_switch_links = list(live["inter_switch_links"]) if live else []
+            inter_switch_links = []
+            if live:
+                for isl in live["inter_switch_links"]:
+                    pair = frozenset((isl["source_id"], isl["target_id"]))
+                    link_down = (
+                        pair in self._failed_links
+                        or isl["source_id"] in self._failed_switches
+                        or isl["target_id"] in self._failed_switches
+                    )
+                    inter_switch_links.append({
+                        **isl,
+                        "status": "down" if link_down else "up",
+                    })
+
+            switches = []
+            if spec:
+                for sw in spec["switches"]:
+                    switches.append({
+                        **sw,
+                        "status": "down" if sw["id"] in self._failed_switches else "up",
+                    })
+
+            failed_links = [
+                {"source": sorted(pair)[0], "target": sorted(pair)[1]}
+                for pair in sorted(self._failed_links, key=lambda p: tuple(sorted(p)))
+            ]
+            failed_switches = sorted(self._failed_switches)
+
             return {
                 "available": True,
                 "is_simulated": False,
@@ -495,11 +546,13 @@ class MininetBridgeManager:
                 "started_at": self._started_at,
                 "uptime_seconds": uptime,
                 "host_count": len(hosts),
-                "switch_count": len(spec["switches"]) if spec else 0,
+                "switch_count": len(switches),
                 "link_count": len(spec["links"]) if spec else 0,
                 "hosts": hosts,
-                "switches": list(spec["switches"]) if spec else [],
+                "switches": switches,
                 "inter_switch_links": inter_switch_links,
+                "failed_links": failed_links,
+                "failed_switches": failed_switches,
                 "connected_switches": list(self._connected_switches),
                 "warnings": list(spec["warnings"]) if spec else [],
                 "last_error": self._last_error,
@@ -533,6 +586,8 @@ class MininetBridgeManager:
             self._last_error = None
             self._last_verify = None
             self._connected_switches = []
+            self._failed_links = set()
+            self._failed_switches = set()
 
         net = None
         try:
@@ -594,6 +649,8 @@ class MininetBridgeManager:
             self._active_spec = None
             self._live_topology = None
             self._connected_switches = []
+            self._failed_links = set()
+            self._failed_switches = set()
             self._started_at = None
             self._started_monotonic = None
             self._last_verify = None
@@ -737,6 +794,199 @@ class MininetBridgeManager:
 
         return result
 
+    def set_link_status(self, source_id, target_id, status):
+        """Bring a real Mininet link down or up using net.configLinkStatus()."""
+        if not isinstance(source_id, str) or not source_id.strip():
+            raise ValueError("'source' node id is required")
+        if not isinstance(target_id, str) or not target_id.strip():
+            raise ValueError("'target' node id is required")
+        if source_id == target_id:
+            raise ValueError("Link endpoints must be different nodes")
+        if status not in {"up", "down"}:
+            raise ValueError("Link status must be 'up' or 'down'")
+
+        pair = frozenset((source_id, target_id))
+        with self._lock:
+            if self._state != "running" or self._net is None or self._active_spec is None:
+                raise BridgeError("No live Mininet network is running.", status_code=409)
+
+            spec = self._active_spec
+            mn_a = spec["id_to_mn_name"].get(source_id)
+            mn_b = spec["id_to_mn_name"].get(target_id)
+            if not mn_a or not mn_b:
+                raise BridgeError(
+                    f"Link between '{source_id}' and '{target_id}' not found in live topology",
+                    status_code=404,
+                )
+
+            link_exists = any(
+                frozenset((l["original_source"], l["original_target"])) == pair
+                for l in spec["links"]
+            )
+            if not link_exists:
+                raise BridgeError(
+                    f"Link between '{source_id}' and '{target_id}' not found in live topology",
+                    status_code=404,
+                )
+
+            if status == "up" and (
+                source_id in self._failed_switches or target_id in self._failed_switches
+            ):
+                raise BridgeError(
+                    "Cannot restore link while one of its switches is down. "
+                    "Restore the switch first.",
+                    status_code=409,
+                )
+
+            net = self._net
+            already_in_state = (
+                (status == "down" and pair in self._failed_links)
+                or (status == "up" and pair not in self._failed_links)
+            )
+
+        if not already_in_state:
+            logger.info(
+                "Setting live Mininet link %s (%s) <-> %s (%s) to %s",
+                source_id,
+                mn_a,
+                target_id,
+                mn_b,
+                status,
+            )
+            try:
+                net.configLinkStatus(mn_a, mn_b, status)
+            except Exception as exc:
+                logger.exception("Failed to set live link status")
+                raise BridgeError(
+                    f"Failed to set live link '{source_id}' <-> '{target_id}' {status}: {exc}",
+                    status_code=500,
+                ) from exc
+
+        with self._lock:
+            if status == "down":
+                self._failed_links.add(pair)
+            else:
+                self._failed_links.discard(pair)
+
+        return {
+            "is_simulated": False,
+            "metrics_source": "mininet_live",
+            "changed": not already_in_state,
+            "link": {
+                "source": source_id,
+                "target": target_id,
+                "status": status,
+            },
+            "message": (
+                f"Live Mininet link '{source_id}' <-> '{target_id}' is now {status}"
+                if not already_in_state
+                else f"Live Mininet link '{source_id}' <-> '{target_id}' is already {status}"
+            ),
+        }
+
+    def set_switch_status(self, switch_id, status):
+        """Fail or restore a real OVS switch in Mininet (links + OpenFlow controller)."""
+        if not isinstance(switch_id, str) or not switch_id.strip():
+            raise ValueError("'switch_id' is required")
+        if status not in {"up", "down"}:
+            raise ValueError("Switch status must be 'up' or 'down'")
+
+        with self._lock:
+            if self._state != "running" or self._net is None or self._active_spec is None:
+                raise BridgeError("No live Mininet network is running.", status_code=409)
+
+            spec = self._active_spec
+            sw_spec = next(
+                (sw for sw in spec["switches"] if sw["id"] == switch_id),
+                None,
+            )
+            if sw_spec is None:
+                raise BridgeError(
+                    f"Switch '{switch_id}' not found in live topology",
+                    status_code=404,
+                )
+
+            already_in_state = (
+                (status == "down" and switch_id in self._failed_switches)
+                or (status == "up" and switch_id not in self._failed_switches)
+            )
+            net = self._net
+            sw_mn = sw_spec["mn_name"]
+
+            # Collect links attached to this switch
+            attached_links = []
+            for link in spec["links"]:
+                if link["original_source"] == switch_id:
+                    attached_links.append((link["original_target"], link["target"]))
+                elif link["original_target"] == switch_id:
+                    attached_links.append((link["original_source"], link["source"]))
+
+            failed_links_snapshot = set(self._failed_links)
+            failed_switches_snapshot = set(self._failed_switches)
+
+        if not already_in_state:
+            try:
+                if status == "down":
+                    logger.info(
+                        "Failing live switch %s (%s): disconnecting controller & links",
+                        switch_id,
+                        sw_mn,
+                    )
+                    for _nbr_id, nbr_mn in attached_links:
+                        net.configLinkStatus(sw_mn, nbr_mn, "down")
+                    self._ovs_controller_toggler(
+                        sw_mn, "disconnect", self.controller_ip, self.controller_port
+                    )
+                else:
+                    logger.info(
+                        "Restoring live switch %s (%s): reconnecting controller & links",
+                        switch_id,
+                        sw_mn,
+                    )
+                    self._ovs_controller_toggler(
+                        sw_mn, "connect", self.controller_ip, self.controller_port
+                    )
+                    self._switch_waiter([sw_spec], timeout=8)
+                    for nbr_id, nbr_mn in attached_links:
+                        pair = frozenset((switch_id, nbr_id))
+                        if (
+                            pair not in failed_links_snapshot
+                            and nbr_id not in failed_switches_snapshot
+                        ):
+                            net.configLinkStatus(sw_mn, nbr_mn, "up")
+            except Exception as exc:
+                logger.exception("Failed to %s live switch %s", status, switch_id)
+                raise BridgeError(
+                    f"Failed to set live switch '{switch_id}' {status}: {exc}",
+                    status_code=500,
+                ) from exc
+
+        with self._lock:
+            if status == "down":
+                self._failed_switches.add(switch_id)
+                if sw_mn in self._connected_switches:
+                    self._connected_switches.remove(sw_mn)
+            else:
+                self._failed_switches.discard(switch_id)
+                if sw_mn not in self._connected_switches:
+                    self._connected_switches.append(sw_mn)
+                    self._connected_switches.sort()
+
+        return {
+            "is_simulated": False,
+            "metrics_source": "mininet_live",
+            "changed": not already_in_state,
+            "switch": {
+                **sw_spec,
+                "status": status,
+            },
+            "message": (
+                f"Live OVS switch '{switch_id}' ({sw_mn}) is now {status}"
+                if not already_in_state
+                else f"Live OVS switch '{switch_id}' ({sw_mn}) is already {status}"
+            ),
+        }
+
 
 def create_bridge_server(manager, token, host=DEFAULT_BRIDGE_HOST, port=DEFAULT_BRIDGE_PORT):
     """Create a loopback-only authenticated ThreadingHTTPServer."""
@@ -828,6 +1078,44 @@ def create_bridge_server(manager, token, host=DEFAULT_BRIDGE_HOST, port=DEFAULT_
                         source_id=payload.get("source_id"),
                         destination_id=payload.get("destination_id"),
                         count=payload.get("count", 4),
+                    )
+                    self._send_json(result, status_code=200)
+                    return
+
+                if self.path == "/fail-link":
+                    payload = self._read_json_body()
+                    result = manager.set_link_status(
+                        source_id=payload.get("source"),
+                        target_id=payload.get("target"),
+                        status="down",
+                    )
+                    self._send_json(result, status_code=200)
+                    return
+
+                if self.path == "/restore-link":
+                    payload = self._read_json_body()
+                    result = manager.set_link_status(
+                        source_id=payload.get("source"),
+                        target_id=payload.get("target"),
+                        status="up",
+                    )
+                    self._send_json(result, status_code=200)
+                    return
+
+                if self.path == "/fail-switch":
+                    payload = self._read_json_body()
+                    result = manager.set_switch_status(
+                        switch_id=payload.get("switch_id"),
+                        status="down",
+                    )
+                    self._send_json(result, status_code=200)
+                    return
+
+                if self.path == "/restore-switch":
+                    payload = self._read_json_body()
+                    result = manager.set_switch_status(
+                        switch_id=payload.get("switch_id"),
+                        status="up",
                     )
                     self._send_json(result, status_code=200)
                     return

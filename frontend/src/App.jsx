@@ -29,6 +29,11 @@ import {
   verifyLiveNetwork as apiVerifyLiveNetwork,
   installLiveRoute as apiInstallLiveRoute,
   pingLivePair as apiPingLivePair,
+  getLiveMetrics as apiGetLiveMetrics,
+  failLiveLink as apiFailLiveLink,
+  restoreLiveLink as apiRestoreLiveLink,
+  failLiveSwitch as apiFailLiveSwitch,
+  restoreLiveSwitch as apiRestoreLiveSwitch,
 } from "./api";
 import PacketEdge from "./components/PacketEdge";
 import MetricsDashboard from "./components/MetricsDashboard";
@@ -188,6 +193,7 @@ function App() {
 
   const [metrics, setMetrics] = useState(null);
   const [liveStatus, setLiveStatus] = useState(null);
+  const [liveMetrics, setLiveMetrics] = useState(null);
   const [liveError, setLiveError] = useState(null);
   const [isLiveBusy, setIsLiveBusy] = useState(false);
   const [installedLiveRoute, setInstalledLiveRoute] = useState(null);
@@ -281,10 +287,14 @@ function App() {
 
   const refreshLiveStatus = useCallback(async () => {
     try {
-      const response = await apiGetLiveStatus();
-      setLiveStatus(response.data);
+      const [statusRes, metricsRes] = await Promise.all([
+        apiGetLiveStatus(),
+        apiGetLiveMetrics().catch(() => null),
+      ]);
+      setLiveStatus(statusRes.data);
+      if (metricsRes) setLiveMetrics(metricsRes.data);
       setLiveError(null);
-      return response.data;
+      return statusRes.data;
     } catch (error) {
       const message =
         error.response?.data?.error ||
@@ -899,7 +909,7 @@ function App() {
         targetPath
       );
       setInstalledLiveRoute(response.data);
-      await refreshMetrics();
+      await Promise.all([refreshMetrics(), refreshLiveStatus()]);
       showStatus(response.data.message, "success");
     } catch (error) {
       const message =
@@ -930,6 +940,117 @@ function App() {
       const message =
         error.response?.data?.error || "Real Mininet host-to-host ping failed.";
       setLiveError(message);
+    } finally {
+      setIsLiveBusy(false);
+    }
+  };
+
+  const applyLiveFailureResult = async (data, fallbackMessage) => {
+    const [updatedMetrics] = await Promise.all([
+      refreshMetrics(),
+      refreshLiveStatus(),
+    ]);
+    const { failedLinks, failedSwitches } =
+      getFailureSetsFromMetrics(updatedMetrics);
+
+    let nextPath = activePath;
+    if (data.route_lost) {
+      nextPath = null;
+      setActivePath(null);
+      setInstalledLiveRoute(null);
+      setRouteResult({
+        error: "Live route lost: no alternative path available in Mininet.",
+      });
+      showStatus(`${data.message}. No alternative live route available.`, "error");
+    } else if (data.rerouted && data.active_route?.path) {
+      nextPath = data.active_route.path;
+      setActivePath(nextPath);
+      setInstalledLiveRoute({
+        status: "installed",
+        replaced: true,
+        source: data.active_route.source,
+        destination: data.active_route.destination,
+        src_ip: data.active_route.src_ip,
+        dst_ip: data.active_route.dst_ip,
+        path: data.active_route.path,
+        total_cost: data.active_route.total_cost,
+        hops: data.active_route.flow_hops || [],
+      });
+      setRouteResult({
+        source: data.active_route.source,
+        destination: data.active_route.destination,
+        path: data.active_route.path,
+        total_cost: data.active_route.total_cost,
+        hops: data.active_route.hops,
+      });
+      showStatus(
+        `Live OpenFlow route auto-rerouted! New path: ${data.active_route.path
+          .map((id) => getNodeLabel(id))
+          .join(" → ")}`,
+        "warning"
+      );
+    } else {
+      showStatus(data.message || fallbackMessage, "info");
+    }
+
+    applyVisualState(nextPath, failedLinks, failedSwitches, packetAnimationEnabled);
+  };
+
+  const handleFailLiveLink = async (linkSource, linkTarget) => {
+    setIsLiveBusy(true);
+    setLiveError(null);
+    try {
+      const res = await apiFailLiveLink(linkSource, linkTarget);
+      await applyLiveFailureResult(res.data, "Live link failed.");
+    } catch (error) {
+      setLiveError(
+        error.response?.data?.error || "Failed to bring live Mininet link down."
+      );
+    } finally {
+      setIsLiveBusy(false);
+    }
+  };
+
+  const handleRestoreLiveLink = async (linkSource, linkTarget) => {
+    setIsLiveBusy(true);
+    setLiveError(null);
+    try {
+      const res = await apiRestoreLiveLink(linkSource, linkTarget);
+      await applyLiveFailureResult(res.data, "Live link restored.");
+    } catch (error) {
+      setLiveError(
+        error.response?.data?.error || "Failed to restore live Mininet link."
+      );
+    } finally {
+      setIsLiveBusy(false);
+    }
+  };
+
+  const handleFailLiveSwitch = async (switchId) => {
+    setIsLiveBusy(true);
+    setLiveError(null);
+    try {
+      const res = await apiFailLiveSwitch(switchId);
+      await applyLiveFailureResult(res.data, "Live switch failed.");
+    } catch (error) {
+      setLiveError(
+        error.response?.data?.error || "Failed to fail live OVS switch."
+      );
+    } finally {
+      setIsLiveBusy(false);
+    }
+  };
+
+  const handleRestoreLiveSwitch = async (switchId) => {
+    setIsLiveBusy(true);
+    setLiveError(null);
+    try {
+      const res = await apiRestoreLiveSwitch(switchId);
+      await applyLiveFailureResult(res.data, "Live switch restored.");
+    } catch (error) {
+      setLiveError(
+        error.response?.data?.error || "Failed to restore live OVS switch."
+      );
     } finally {
       setIsLiveBusy(false);
     }
@@ -1290,6 +1411,7 @@ function App() {
 
           <LiveMininetPanel
             liveStatus={liveStatus}
+            liveMetrics={liveMetrics}
             isLiveBusy={isLiveBusy}
             liveError={liveError}
             hasNodes={nodes.length > 0}
@@ -1305,6 +1427,10 @@ function App() {
             onVerifyLive={handleVerifyLiveNetwork}
             onInstallActiveRoute={() => handleInstallLiveRoute(null)}
             onPingPair={handlePingLivePair}
+            onFailLiveLink={handleFailLiveLink}
+            onRestoreLiveLink={handleRestoreLiveLink}
+            onFailLiveSwitch={handleFailLiveSwitch}
+            onRestoreLiveSwitch={handleRestoreLiveSwitch}
           />
         </main>
       </div>

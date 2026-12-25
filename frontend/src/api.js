@@ -53,3 +53,17 @@ export const pingLivePair = (source, destination, count = 4) =>
   apiClient.post("/api/live/ping-pair", { source, destination, count });
 
 export const getLiveFlows = () => apiClient.get("/api/live/flows");
+
+export const getLiveMetrics = () => apiClient.get("/api/live/metrics");
+
+export const failLiveLink = (source, target) =>
+  apiClient.post("/api/live/fail-link", { source, target });
+
+export const restoreLiveLink = (source, target) =>
+  apiClient.post("/api/live/restore-link", { source, target });
+
+export const failLiveSwitch = (switchId) =>
+  apiClient.post("/api/live/fail-switch", { switch_id: switchId });
+
+export const restoreLiveSwitch = (switchId) =>
+  apiClient.post("/api/live/restore-switch", { switch_id: switchId });

@@ -3,6 +3,7 @@ import unittest
 from unittest.mock import patch
 
 from backend.app import app
+from backend.controllers.live_controller import reset_live_state
 from backend.controllers.topology_controller import topology_manager
 
 
@@ -91,9 +92,11 @@ class LiveApiTests(unittest.TestCase):
     def setUp(self):
         self.client = app.test_client()
         topology_manager.clear()
+        reset_live_state()
 
     def tearDown(self):
         topology_manager.clear()
+        reset_live_state()
 
     def _save_sample_topology(self):
         response = self.client.post(
@@ -341,6 +344,120 @@ class LiveApiTests(unittest.TestCase):
 
         self.assertEqual(response.status_code, 500)
         self.assertIn("loopback", response.json["error"].lower())
+
+    def test_live_fail_link_triggers_automatic_reroute_and_route_lost(self):
+        self.client.post("/api/topology", json=diamond_topology())
+
+        # Install shortest path via switch-2
+        with patch(
+            "backend.controllers.live_controller._call_bridge",
+            return_value=(200, diamond_bridge_status()),
+        ), patch(
+            "backend.controllers.live_controller._call_controller",
+            return_value=(200, {"status": "installed", "route_key": "10.0.0.1->10.0.0.2", "replaced": False}),
+        ):
+            res = self.client.post(
+                "/api/live/install-route",
+                json={"source": "host-1", "destination": "host-2"},
+            )
+        self.assertEqual(res.status_code, 200)
+
+        # Fail link switch-1 <-> switch-2 -> auto-reroutes via switch-3
+        def fake_bridge(path, method="GET", payload=None, timeout=25):
+            if path == "/fail-link":
+                return (200, {"changed": True, "link": {"source": "switch-1", "target": "switch-2", "status": "down"}, "message": "down"})
+            if path == "/status":
+                return (200, diamond_bridge_status())
+            return (200, {})
+
+        with patch(
+            "backend.controllers.live_controller._call_bridge",
+            side_effect=fake_bridge,
+        ), patch(
+            "backend.controllers.live_controller._call_controller",
+            return_value=(200, {"status": "installed", "route_key": "10.0.0.1->10.0.0.2", "replaced": True}),
+        ) as mock_ctrl:
+            fail_res = self.client.post(
+                "/api/live/fail-link",
+                json={"source": "switch-1", "target": "switch-2"},
+            )
+
+        self.assertEqual(fail_res.status_code, 200)
+        self.assertTrue(fail_res.json["rerouted"])
+        self.assertFalse(fail_res.json["route_lost"])
+        self.assertEqual(fail_res.json["reroute_count"], 1)
+        self.assertEqual(
+            fail_res.json["active_route"]["path"],
+            ["host-1", "switch-1", "switch-3", "switch-4", "host-2"],
+        )
+        # Verify OS-Ken received replacement hops via switch-3
+        hops = mock_ctrl.call_args.kwargs["payload"]["hops"]
+        self.assertEqual(
+            [h["dpid"] for h in hops],
+            ["0000000000000001", "0000000000000003", "0000000000000004"],
+        )
+
+        # Fail switch-3 -> no alternative route remains -> route_lost
+        def fake_bridge_sw(path, method="GET", payload=None, timeout=25):
+            if path == "/fail-switch":
+                return (200, {"changed": True, "switch": {"id": "switch-3", "status": "down"}, "message": "down"})
+            return (200, {})
+
+        with patch(
+            "backend.controllers.live_controller._call_bridge",
+            side_effect=fake_bridge_sw,
+        ), patch(
+            "backend.controllers.live_controller._call_controller",
+            return_value=(200, {"status": "cleared"}),
+        ):
+            sw_res = self.client.post(
+                "/api/live/fail-switch",
+                json={"switch_id": "switch-3"},
+            )
+
+        self.assertEqual(sw_res.status_code, 200)
+        self.assertFalse(sw_res.json["rerouted"])
+        self.assertTrue(sw_res.json["route_lost"])
+
+        # Metrics reflect live reroute count and event history
+        metrics = self.client.get("/api/live/metrics").json
+        self.assertFalse(metrics["is_simulated"])
+        self.assertEqual(metrics["reroute_count"], 1)
+        self.assertEqual(metrics["route_status"], "unreachable")
+        event_types = [ev["type"] for ev in metrics["event_history"]]
+        self.assertIn("live_route_rerouted", event_types)
+        self.assertIn("live_route_lost", event_types)
+
+    def test_live_fail_switch_validation_and_restore(self):
+        self.client.post("/api/topology", json=diamond_topology())
+
+        # Non-switch rejected with 400
+        bad = self.client.post(
+            "/api/live/fail-switch",
+            json={"switch_id": "host-1"},
+        )
+        self.assertEqual(bad.status_code, 400)
+
+        # Restore link & switch
+        with patch(
+            "backend.controllers.live_controller._call_bridge",
+            return_value=(200, {"changed": True, "link": {"source": "switch-1", "target": "switch-2", "status": "up"}, "message": "up"}),
+        ):
+            rl = self.client.post(
+                "/api/live/restore-link",
+                json={"source": "switch-1", "target": "switch-2"},
+            )
+        self.assertEqual(rl.status_code, 200)
+
+        with patch(
+            "backend.controllers.live_controller._call_bridge",
+            return_value=(200, {"changed": True, "switch": {"id": "switch-2", "status": "up"}, "message": "up"}),
+        ):
+            rs = self.client.post(
+                "/api/live/restore-switch",
+                json={"switch_id": "switch-2"},
+            )
+        self.assertEqual(rs.status_code, 200)
 
 
 if __name__ == "__main__":

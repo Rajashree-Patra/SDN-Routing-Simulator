@@ -915,3 +915,61 @@ body {
   border-top: 1px solid #303443;
   padding-top: 8px;
 }
+
+.live-failure-controls {
+  background: #20232e;
+  border: 1px solid #303443;
+  border-radius: 8px;
+  padding: 14px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.live-failure-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.live-failure-header h4 {
+  margin: 0;
+  color: #e2e8f0;
+  font-size: 14px;
+}
+
+.live-reroute-summary {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 13px;
+  color: #cbd5e1;
+  border-top: 1px solid #303443;
+  padding-top: 8px;
+}
+
+.live-conn-down-err {
+  color: #f87171;
+  font-weight: 700;
+}
+
+.event-live_link_failed .event-badge,
+.event-live_switch_failed .event-badge,
+.event-live_route_lost .event-badge {
+  background: #450a0a;
+  color: #fca5a5;
+}
+
+.event-live_link_restored .event-badge,
+.event-live_switch_restored .event-badge,
+.event-live_route_installed .event-badge {
+  background: #14532d;
+  color: #86efac;
+}
+
+.event-live_route_rerouted .event-badge {
+  background: #451a03;
+  color: #fde68a;
+}

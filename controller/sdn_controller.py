@@ -14,6 +14,7 @@ Run using system-installed OS-Ken (NOT ./venv):
 """
 
 import hmac
+from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
@@ -101,6 +102,7 @@ class SDNLearningSwitchController(app_manager.OSKenApp):
         self.datapaths = {}
         self._state_lock = threading.Lock()
         self.installed_paths = {}  # route_key -> route spec
+        self.openflow_events = []  # recent switch/port OpenFlow events
 
         # Flow stats wait tracking
         self._stats_lock = threading.Lock()
@@ -204,12 +206,20 @@ class SDNLearningSwitchController(app_manager.OSKenApp):
                             for d in sorted(controller.datapaths.keys())
                         ]
                         routes = list(controller.installed_paths.keys())
+                        events = list(controller.openflow_events[-30:])
                     self._send_json({
                         "status": "ok",
                         "openflow_version": "OpenFlow13",
                         "connected_switches": dpids,
                         "installed_routes": routes,
+                        "openflow_events": events,
                     })
+                    return
+
+                if self.path == "/events":
+                    with controller._state_lock:
+                        events = list(controller.openflow_events)
+                    self._send_json({"events": events}, status_code=200)
                     return
 
                 if self.path == "/flows":
@@ -591,6 +601,64 @@ class SDNLearningSwitchController(app_manager.OSKenApp):
                 if not (msg.flags & ofproto_v1_3.OFPMPF_REPLY_MORE):
                     pending["event"].set()
 
+    def _record_of_event(self, event_type, dpid, details=None):
+        entry = {
+            "id": len(self.openflow_events) + 1,
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+            "type": event_type,
+            "dpid": self._format_dpid(dpid),
+            "details": details or {},
+        }
+        self.openflow_events.append(entry)
+        if len(self.openflow_events) > 200:
+            self.openflow_events = self.openflow_events[-200:]
+        return entry
+
+    @set_ev_cls(ofp_event.EventOFPPortStatus, MAIN_DISPATCHER)
+    def port_status_handler(self, ev):
+        """Log OpenFlow port up/down/delete events from connected switches."""
+        msg = ev.msg
+        dpid = msg.datapath.id
+        ofproto = msg.datapath.ofproto
+        reason = msg.reason
+        desc = msg.desc
+
+        if reason == ofproto.OFPPR_ADD:
+            reason_str = "ADD"
+        elif reason == ofproto.OFPPR_DELETE:
+            reason_str = "DELETE"
+        elif reason == ofproto.OFPPR_MODIFY:
+            reason_str = "MODIFY"
+        else:
+            reason_str = str(reason)
+
+        link_down = bool(desc.state & ofproto.OFPPS_LINK_DOWN)
+        port_down = bool(desc.config & ofproto.OFPPC_PORT_DOWN)
+
+        with self._state_lock:
+            self._record_of_event(
+                "port_status",
+                dpid,
+                {
+                    "port_no": desc.port_no,
+                    "name": desc.name.decode("utf-8", errors="replace")
+                    if isinstance(desc.name, bytes)
+                    else str(desc.name),
+                    "reason": reason_str,
+                    "link_down": link_down,
+                    "port_down": port_down,
+                },
+            )
+
+        self.logger.info(
+            "OpenFlow PortStatus on switch dpid=%s: port=%s reason=%s link_down=%s port_down=%s",
+            self._format_dpid(dpid),
+            desc.port_no,
+            reason_str,
+            link_down,
+            port_down,
+        )
+
     @set_ev_cls(ofp_event.EventOFPSwitchFeatures, CONFIG_DISPATCHER)
     def switch_features_handler(self, ev):
         """Handle switch handshake completion, table-miss flow, and route replay."""
@@ -604,6 +672,7 @@ class SDNLearningSwitchController(app_manager.OSKenApp):
             self.mac_to_port.setdefault(dpid, {})
             total_switches = len(self.datapaths)
             paths_to_replay = list(self.installed_paths.values())
+            self._record_of_event("switch_connected", dpid)
 
         self.logger.info(
             "Switch connected: dpid=%s (total connected switches=%d)",
@@ -661,6 +730,8 @@ class SDNLearningSwitchController(app_manager.OSKenApp):
                 removed = self.datapaths.pop(dpid, None)
                 self.mac_to_port.pop(dpid, None)
                 total = len(self.datapaths)
+                if removed is not None:
+                    self._record_of_event("switch_disconnected", dpid)
             if removed is not None:
                 self.logger.info(
                     "Switch disconnected: dpid=%s (total connected switches=%d)",

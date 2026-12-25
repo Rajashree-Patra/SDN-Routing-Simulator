@@ -7,6 +7,7 @@ installations are forwarded over loopback HTTP to controller/sdn_controller.py
 (127.0.0.1:8080).
 """
 
+from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
@@ -30,6 +31,192 @@ DEFAULT_CONTROLLER_TOKEN_FILE = Path.home() / ".sdn_osken_controller_token"
 CONTROLLER_TOKEN_HEADER = "X-Controller-Token"
 
 ALLOWED_LOOPBACK_HOSTS = {"127.0.0.1", "localhost"}
+
+_live_state = {
+    "active_route": None,
+    "previous_route": None,
+    "reroute_count": 0,
+    "event_history": [],
+}
+
+
+def reset_live_state():
+    _live_state["active_route"] = None
+    _live_state["previous_route"] = None
+    _live_state["reroute_count"] = 0
+    _live_state["event_history"] = []
+
+
+def _record_live_event(event_type, message, **details):
+    event = {
+        "id": len(_live_state["event_history"]) + 1,
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+        "type": event_type,
+        "message": message,
+        "is_simulated": False,
+        "metrics_source": "mininet_live",
+        **details,
+    }
+    _live_state["event_history"].append(event)
+    return event
+
+
+def _is_link_on_path(path, source, target):
+    if not path or len(path) < 2:
+        return False
+    target_pair = frozenset((source, target))
+    return any(
+        frozenset((path[i], path[i + 1])) == target_pair
+        for i in range(len(path) - 1)
+    )
+
+
+def _perform_live_reroute(reason, trigger_details):
+    active = _live_state["active_route"]
+    if not active or not active.get("path"):
+        return {
+            "rerouted": False,
+            "route_lost": False,
+            "active_route": active,
+            "previous_path": None,
+        }
+
+    previous_path = list(active["path"])
+    previous_cost = active.get("total_cost")
+    source = active["source"]
+    destination = active["destination"]
+    route_key = active.get("route_key")
+
+    engine = RoutingEngine(topology_manager.get_active_graph())
+    result = engine.find_shortest_path(source, destination)
+
+    if "error" in result:
+        if route_key:
+            try:
+                _call_controller(
+                    "/routes/clear",
+                    method="POST",
+                    payload={"route_key": route_key},
+                    timeout=5,
+                )
+            except ValueError:
+                pass
+
+        _live_state["previous_route"] = dict(active)
+        _live_state["active_route"] = {
+            "source": source,
+            "destination": destination,
+            "path": None,
+            "total_cost": None,
+            "hops": None,
+            "route_key": route_key,
+            "status": "unreachable",
+        }
+        topology_manager.set_active_route(
+            source=source,
+            destination=destination,
+            path=None,
+            total_cost=None,
+            hops=None,
+            status="unreachable",
+        )
+        _record_live_event(
+            "live_route_lost",
+            f"Live route between '{source}' and '{destination}' lost after {reason}; no alternative path exists.",
+            source=source,
+            destination=destination,
+            previous_path=previous_path,
+            previous_cost=previous_cost,
+            new_path=None,
+            reason=reason,
+            **trigger_details,
+        )
+        return {
+            "rerouted": False,
+            "route_lost": True,
+            "previous_path": previous_path,
+            "active_route": _live_state["active_route"],
+            "error": result["error"],
+        }
+
+    new_path = result["path"]
+    bridge_code, bridge_status = _call_bridge("/status", method="GET", timeout=5)
+    if bridge_code != 200 or not bridge_status.get("running"):
+        raise RuntimeError(
+            bridge_status.get("error", "Live Mininet bridge is not running")
+        )
+
+    translated = translate_path_to_hops(new_path, topology_manager, bridge_status)
+    ctrl_payload = {
+        "route_key": route_key or f"{translated['src_ip']}->{translated['dst_ip']}",
+        "src_ip": translated["src_ip"],
+        "dst_ip": translated["dst_ip"],
+        "src_mac": translated["src_mac"],
+        "dst_mac": translated["dst_mac"],
+        "hops": [
+            {
+                "dpid": hop["dpid"],
+                "forward_port": hop["forward_port"],
+                "reverse_port": hop["reverse_port"],
+            }
+            for hop in translated["hops"]
+        ],
+    }
+
+    ctrl_code, ctrl_body = _call_controller(
+        "/routes/install",
+        method="POST",
+        payload=ctrl_payload,
+        timeout=15,
+    )
+    if ctrl_code != 200:
+        raise RuntimeError(
+            ctrl_body.get("error", "OS-Ken failed to install replacement route")
+        )
+
+    _live_state["previous_route"] = dict(active)
+    _live_state["reroute_count"] += 1
+    _live_state["active_route"] = {
+        "source": source,
+        "destination": destination,
+        "src_ip": translated["src_ip"],
+        "dst_ip": translated["dst_ip"],
+        "path": new_path,
+        "total_cost": result["total_cost"],
+        "hops": result["hops"],
+        "route_key": ctrl_payload["route_key"],
+        "flow_hops": translated["hops"],
+        "status": "active",
+    }
+    topology_manager.set_active_route(
+        source=source,
+        destination=destination,
+        path=new_path,
+        total_cost=result["total_cost"],
+        hops=result["hops"],
+        status="active",
+    )
+    _record_live_event(
+        "live_route_rerouted",
+        f"Live OpenFlow route rerouted after {reason}: {' -> '.join(new_path)}.",
+        source=source,
+        destination=destination,
+        previous_path=previous_path,
+        previous_cost=previous_cost,
+        new_path=new_path,
+        new_cost=result["total_cost"],
+        hops=result["hops"],
+        reason=reason,
+        **trigger_details,
+    )
+    return {
+        "rerouted": True,
+        "route_lost": False,
+        "previous_path": previous_path,
+        "active_route": _live_state["active_route"],
+        "hops": translated["hops"],
+        "reroute_count": _live_state["reroute_count"],
+    }
 
 
 def _get_loopback_url(env_var, default_url, label):
@@ -368,6 +555,9 @@ def start_live_network():
     if status_code is None:
         return jsonify(body), 503
 
+    if status_code == 200:
+        reset_live_state()
+
     return jsonify(body), status_code
 
 
@@ -383,6 +573,7 @@ def stop_live_network():
 
     # Best-effort clear of explicit path flows on OS-Ken (OS-Ken keeps running).
     if status_code == 200:
+        reset_live_state()
         try:
             _call_controller("/routes/clear", method="POST", payload={}, timeout=3)
         except ValueError:
@@ -491,6 +682,30 @@ def install_live_route():
         hops=len(path) - 1,
         status="active",
     )
+    _live_state["previous_route"] = (
+        dict(_live_state["active_route"]) if _live_state["active_route"] else None
+    )
+    _live_state["active_route"] = {
+        "source": path[0],
+        "destination": path[-1],
+        "src_ip": translated["src_ip"],
+        "dst_ip": translated["dst_ip"],
+        "path": list(path),
+        "total_cost": translated["total_cost"],
+        "hops": len(path) - 1,
+        "route_key": ctrl_body.get("route_key"),
+        "flow_hops": translated["hops"],
+        "status": "active",
+    }
+    _record_live_event(
+        "live_route_installed",
+        f"Installed live OpenFlow 1.3 route: {' -> '.join(path)}.",
+        source=path[0],
+        destination=path[-1],
+        path=list(path),
+        total_cost=translated["total_cost"],
+        replaced=ctrl_body.get("replaced", False),
+    )
 
     return jsonify({
         "status": "installed",
@@ -568,3 +783,292 @@ def get_live_flows():
         return jsonify(ctrl_body), 503
 
     return jsonify(ctrl_body), ctrl_code
+
+
+@live_api.route("/api/live/metrics", methods=["GET"])
+def get_live_metrics():
+    active = _live_state["active_route"]
+    prev = _live_state["previous_route"]
+    return jsonify({
+        "is_simulated": False,
+        "metrics_source": "mininet_live",
+        "active_route": list(active["path"]) if active and active.get("path") else None,
+        "route_status": active["status"] if active else "none",
+        "source": active["source"] if active else None,
+        "destination": active["destination"] if active else None,
+        "total_cost": active["total_cost"] if active else None,
+        "hops": active["hops"] if active else None,
+        "previous_route": list(prev["path"]) if prev and prev.get("path") else None,
+        "reroute_count": _live_state["reroute_count"],
+        "event_history": list(_live_state["event_history"]),
+    })
+
+
+def _parse_live_link_request():
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return None, None, (jsonify({"error": "Request body must be a JSON object"}), 400)
+    source = data.get("source")
+    target = data.get("target")
+    if (
+        not isinstance(source, str)
+        or not source.strip()
+        or not isinstance(target, str)
+        or not target.strip()
+    ):
+        return None, None, (
+            jsonify({"error": "Valid 'source' and 'target' node ids are required"}),
+            400,
+        )
+    if source == target:
+        return None, None, (
+            jsonify({"error": "Link endpoints must be different nodes"}),
+            400,
+        )
+    return source, target, None
+
+
+def _parse_live_switch_request():
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return None, (jsonify({"error": "Request body must be a JSON object"}), 400)
+    switch_id = data.get("switch_id")
+    if not isinstance(switch_id, str) or not switch_id.strip():
+        return None, (jsonify({"error": "A valid 'switch_id' is required"}), 400)
+    return switch_id, None
+
+
+@live_api.route("/api/live/fail-link", methods=["POST"])
+def fail_live_link():
+    source, target, err = _parse_live_link_request()
+    if err:
+        return err
+
+    if topology_manager.get_link(source, target) is None:
+        return jsonify({
+            "error": f"Link between '{source}' and '{target}' not found in saved topology"
+        }), 404
+
+    try:
+        bridge_code, bridge_body = _call_bridge(
+            "/fail-link",
+            method="POST",
+            payload={"source": source, "target": target},
+            timeout=15,
+        )
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 500
+
+    if bridge_code is None:
+        return jsonify(bridge_body), 503
+    if bridge_code != 200:
+        return jsonify(bridge_body), bridge_code
+
+    topology_manager.set_link_status(source, target, "down")
+    if bridge_body.get("changed"):
+        _record_live_event(
+            "live_link_failed",
+            f"Live Mininet link '{source}' <-> '{target}' went down.",
+            link_source=source,
+            link_target=target,
+        )
+
+    active = _live_state["active_route"]
+    affected = active and _is_link_on_path(active.get("path"), source, target)
+
+    reroute_info = {
+        "rerouted": False,
+        "route_lost": False,
+        "previous_path": None,
+        "active_route": active,
+    }
+    if affected:
+        try:
+            reroute_info = _perform_live_reroute(
+                reason=f"live link failure ({source} <-> {target})",
+                trigger_details={"link_source": source, "link_target": target},
+            )
+        except (ValueError, RuntimeError) as exc:
+            return jsonify({
+                "error": f"Link failed in Mininet, but automatic rerouting failed: {exc}",
+                "link": bridge_body.get("link"),
+                "is_simulated": False,
+                "metrics_source": "mininet_live",
+            }), 500
+
+    return jsonify({
+        "is_simulated": False,
+        "metrics_source": "mininet_live",
+        "message": bridge_body.get("message"),
+        "link": bridge_body.get("link"),
+        "rerouted": reroute_info["rerouted"],
+        "route_lost": reroute_info["route_lost"],
+        "previous_path": reroute_info["previous_path"],
+        "active_route": reroute_info["active_route"],
+        "reroute_count": _live_state["reroute_count"],
+        "error": reroute_info.get("error"),
+    })
+
+
+@live_api.route("/api/live/restore-link", methods=["POST"])
+def restore_live_link():
+    source, target, err = _parse_live_link_request()
+    if err:
+        return err
+
+    if topology_manager.get_link(source, target) is None:
+        return jsonify({
+            "error": f"Link between '{source}' and '{target}' not found in saved topology"
+        }), 404
+
+    try:
+        bridge_code, bridge_body = _call_bridge(
+            "/restore-link",
+            method="POST",
+            payload={"source": source, "target": target},
+            timeout=15,
+        )
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 500
+
+    if bridge_code is None:
+        return jsonify(bridge_body), 503
+    if bridge_code != 200:
+        return jsonify(bridge_body), bridge_code
+
+    topology_manager.set_link_status(source, target, "up")
+    if bridge_body.get("changed"):
+        _record_live_event(
+            "live_link_restored",
+            f"Live Mininet link '{source}' <-> '{target}' was restored.",
+            link_source=source,
+            link_target=target,
+        )
+
+    return jsonify({
+        "is_simulated": False,
+        "metrics_source": "mininet_live",
+        "message": bridge_body.get("message"),
+        "link": bridge_body.get("link"),
+        "reroute_count": _live_state["reroute_count"],
+    })
+
+
+@live_api.route("/api/live/fail-switch", methods=["POST"])
+def fail_live_switch():
+    switch_id, err = _parse_live_switch_request()
+    if err:
+        return err
+
+    node = topology_manager.get_node(switch_id)
+    if node is None:
+        return jsonify({"error": f"Switch '{switch_id}' not found in saved topology"}), 404
+    if node["type"] != "switch":
+        return jsonify({
+            "error": f"Node '{switch_id}' is a '{node['type']}', not a switch"
+        }), 400
+
+    try:
+        bridge_code, bridge_body = _call_bridge(
+            "/fail-switch",
+            method="POST",
+            payload={"switch_id": switch_id},
+            timeout=20,
+        )
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 500
+
+    if bridge_code is None:
+        return jsonify(bridge_body), 503
+    if bridge_code != 200:
+        return jsonify(bridge_body), bridge_code
+
+    topology_manager.set_switch_status(switch_id, "down")
+    if bridge_body.get("changed"):
+        _record_live_event(
+            "live_switch_failed",
+            f"Live OVS switch '{switch_id}' failed and disconnected from OS-Ken.",
+            switch_id=switch_id,
+        )
+
+    active = _live_state["active_route"]
+    affected = active and active.get("path") and switch_id in active["path"]
+
+    reroute_info = {
+        "rerouted": False,
+        "route_lost": False,
+        "previous_path": None,
+        "active_route": active,
+    }
+    if affected:
+        try:
+            reroute_info = _perform_live_reroute(
+                reason=f"live switch failure ({switch_id})",
+                trigger_details={"switch_id": switch_id},
+            )
+        except (ValueError, RuntimeError) as exc:
+            return jsonify({
+                "error": f"Switch failed in Mininet, but automatic rerouting failed: {exc}",
+                "switch": bridge_body.get("switch"),
+                "is_simulated": False,
+                "metrics_source": "mininet_live",
+            }), 500
+
+    return jsonify({
+        "is_simulated": False,
+        "metrics_source": "mininet_live",
+        "message": bridge_body.get("message"),
+        "switch": bridge_body.get("switch"),
+        "rerouted": reroute_info["rerouted"],
+        "route_lost": reroute_info["route_lost"],
+        "previous_path": reroute_info["previous_path"],
+        "active_route": reroute_info["active_route"],
+        "reroute_count": _live_state["reroute_count"],
+        "error": reroute_info.get("error"),
+    })
+
+
+@live_api.route("/api/live/restore-switch", methods=["POST"])
+def restore_live_switch():
+    switch_id, err = _parse_live_switch_request()
+    if err:
+        return err
+
+    node = topology_manager.get_node(switch_id)
+    if node is None:
+        return jsonify({"error": f"Switch '{switch_id}' not found in saved topology"}), 404
+    if node["type"] != "switch":
+        return jsonify({
+            "error": f"Node '{switch_id}' is a '{node['type']}', not a switch"
+        }), 400
+
+    try:
+        bridge_code, bridge_body = _call_bridge(
+            "/restore-switch",
+            method="POST",
+            payload={"switch_id": switch_id},
+            timeout=20,
+        )
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 500
+
+    if bridge_code is None:
+        return jsonify(bridge_body), 503
+    if bridge_code != 200:
+        return jsonify(bridge_body), bridge_code
+
+    topology_manager.set_switch_status(switch_id, "up")
+    if bridge_body.get("changed"):
+        _record_live_event(
+            "live_switch_restored",
+            f"Live OVS switch '{switch_id}' restored and reconnected to OS-Ken.",
+            switch_id=switch_id,
+        )
+
+    return jsonify({
+        "is_simulated": False,
+        "metrics_source": "mininet_live",
+        "message": bridge_body.get("message"),
+        "switch": bridge_body.get("switch"),
+        "reroute_count": _live_state["reroute_count"],
+    })

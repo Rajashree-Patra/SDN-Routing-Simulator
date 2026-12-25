@@ -131,6 +131,7 @@ class MininetBridgeServiceTests(unittest.TestCase):
                 }
                 for sw in switches
             ],
+            ovs_controller_toggler=MagicMock(),
         )
         self.token = "test-secret-token-123"
         self.server = create_bridge_server(
@@ -453,6 +454,93 @@ class MininetBridgeServiceTests(unittest.TestCase):
         self.assertEqual(flows[0]["n_packets"], 5)
         self.assertEqual(flows[0]["n_bytes"], 490)
         self.assertEqual(flows[0]["actions"], "output:2")
+
+    def test_fail_and_restore_link_and_switch_endpoints(self):
+        # Must fail with 409 when idle
+        code, _ = make_request(
+            f"{self.base_url}/fail-link",
+            method="POST",
+            payload={"source": "host-1", "target": "switch-1"},
+            token=self.token,
+        )
+        self.assertEqual(code, 409)
+
+        make_request(
+            f"{self.base_url}/start",
+            method="POST",
+            payload=sample_topology(),
+            token=self.token,
+        )
+
+        # Fail link
+        code, fl = make_request(
+            f"{self.base_url}/fail-link",
+            method="POST",
+            payload={"source": "host-1", "target": "switch-1"},
+            token=self.token,
+        )
+        self.assertEqual(code, 200)
+        self.assertTrue(fl["changed"])
+        self.assertEqual(fl["link"]["status"], "down")
+        self.fake_net.configLinkStatus.assert_called_with("h1", "s1", "down")
+
+        # Idempotent repeat fail
+        code, fl_dup = make_request(
+            f"{self.base_url}/fail-link",
+            method="POST",
+            payload={"source": "switch-1", "target": "host-1"},
+            token=self.token,
+        )
+        self.assertEqual(code, 200)
+        self.assertFalse(fl_dup["changed"])
+
+        # Restore link
+        code, rl = make_request(
+            f"{self.base_url}/restore-link",
+            method="POST",
+            payload={"source": "host-1", "target": "switch-1"},
+            token=self.token,
+        )
+        self.assertEqual(code, 200)
+        self.assertEqual(rl["link"]["status"], "up")
+
+        # Fail non-existent link -> 404
+        code_404, _ = make_request(
+            f"{self.base_url}/fail-link",
+            method="POST",
+            payload={"source": "host-1", "target": "host-2"},
+            token=self.token,
+        )
+        self.assertEqual(code_404, 404)
+
+        # Fail switch -> disconnects controller & links
+        code, fs = make_request(
+            f"{self.base_url}/fail-switch",
+            method="POST",
+            payload={"switch_id": "switch-1"},
+            token=self.token,
+        )
+        self.assertEqual(code, 200)
+        self.assertEqual(fs["switch"]["status"], "down")
+
+        # Cannot restore link while its switch is down -> 409
+        code_conflict, _ = make_request(
+            f"{self.base_url}/restore-link",
+            method="POST",
+            payload={"source": "host-1", "target": "switch-1"},
+            token=self.token,
+        )
+        self.assertEqual(code_conflict, 409)
+
+        # Restore switch
+        code, rs = make_request(
+            f"{self.base_url}/restore-switch",
+            method="POST",
+            payload={"switch_id": "switch-1"},
+            token=self.token,
+        )
+        self.assertEqual(code, 200)
+        self.assertEqual(rs["switch"]["status"], "up")
 
 
 if __name__ == "__main__":
