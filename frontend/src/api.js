@@ -67,3 +67,13 @@ export const failLiveSwitch = (switchId) =>
 
 export const restoreLiveSwitch = (switchId) =>
   apiClient.post("/api/live/restore-switch", { switch_id: switchId });
+
+export const getLiveAnalytics = () => apiClient.get("/api/live/analytics");
+
+export const resetLiveAnalytics = () =>
+  apiClient.post("/api/live/analytics/reset");
+
+export const getLiveTelemetry = () => apiClient.get("/api/live/telemetry");
+
+export const measureLiveThroughput = (source, destination, duration = 3) =>
+  apiClient.post("/api/live/throughput", { source, destination, duration });

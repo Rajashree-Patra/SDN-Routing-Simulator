@@ -18,6 +18,7 @@ Security properties:
 import argparse
 import atexit
 from datetime import datetime, timezone
+import fcntl
 import hmac
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
@@ -338,6 +339,38 @@ def parse_ovs_dump_flows(dump_output):
     return flows
 
 
+def parse_iperf3_json(raw_output):
+    """Parse JSON output from `iperf3 -J` into real throughput metrics."""
+    try:
+        data = json.loads(raw_output)
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"Invalid JSON from iperf3: {exc}") from exc
+
+    if isinstance(data, dict) and data.get("error"):
+        raise ValueError(f"iperf3 error: {data['error']}")
+
+    end = data.get("end", {}) if isinstance(data, dict) else {}
+    sum_sent = end.get("sum_sent") or {}
+    sum_received = end.get("sum_received") or {}
+
+    bits_per_second = sum_received.get("bits_per_second")
+    if bits_per_second is None:
+        bits_per_second = sum_sent.get("bits_per_second")
+
+    if bits_per_second is None:
+        raise ValueError("iperf3 output did not contain throughput statistics")
+
+    return {
+        "throughput_mbps": round(float(bits_per_second) / 1_000_000.0, 2),
+        "bits_per_second": round(float(bits_per_second), 2),
+        "bytes_sent": int(sum_sent.get("bytes", 0)),
+        "bytes_received": int(sum_received.get("bytes", 0)),
+        "retransmits": sum_sent.get("retransmits"),
+        "duration_seconds": round(float(sum_received.get("seconds", sum_sent.get("seconds", 0.0))), 3),
+        "measurement_method": "iperf3_tcp",
+    }
+
+
 def _default_switch_flow_collector(switches):
     """Query actual OpenFlow 1.3 flow packet/byte counts from OVS."""
     counters = []
@@ -480,7 +513,7 @@ class MininetBridgeManager:
         self._flow_collector = flow_collector
         self._ovs_controller_toggler = ovs_controller_toggler
 
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
         self._net = None
         self._state = "idle"  # idle | starting | running | stopping | error
         self._active_spec = None
@@ -529,35 +562,42 @@ class MininetBridgeManager:
                 for pair in sorted(self._failed_links, key=lambda p: tuple(sorted(p)))
             ]
             failed_switches = sorted(self._failed_switches)
+            state_snapshot = self._state
+            running_snapshot = self._state == "running" and self._net is not None
+            started_at_snapshot = self._started_at
+            link_count_snapshot = len(spec["links"]) if spec else 0
+            connected_snapshot = list(self._connected_switches)
+            warnings_snapshot = list(spec["warnings"]) if spec else []
+            last_error_snapshot = self._last_error
+            last_verify_snapshot = dict(self._last_verify) if self._last_verify else None
 
-            return {
-                "available": True,
-                "is_simulated": False,
-                "metrics_source": "mininet_live",
-                "state": self._state,
-                "running": self._state == "running" and self._net is not None,
-                "controller": {
-                    "ip": self.controller_ip,
-                    "port": self.controller_port,
-                    "reachable": self._controller_checker(
-                        self.controller_ip, self.controller_port
-                    ),
-                },
-                "started_at": self._started_at,
-                "uptime_seconds": uptime,
-                "host_count": len(hosts),
-                "switch_count": len(switches),
-                "link_count": len(spec["links"]) if spec else 0,
-                "hosts": hosts,
-                "switches": switches,
-                "inter_switch_links": inter_switch_links,
-                "failed_links": failed_links,
-                "failed_switches": failed_switches,
-                "connected_switches": list(self._connected_switches),
-                "warnings": list(spec["warnings"]) if spec else [],
-                "last_error": self._last_error,
-                "last_verify": dict(self._last_verify) if self._last_verify else None,
-            }
+        reachable = self._controller_checker(self.controller_ip, self.controller_port)
+        return {
+            "available": True,
+            "is_simulated": False,
+            "metrics_source": "mininet_live",
+            "state": state_snapshot,
+            "running": running_snapshot,
+            "controller": {
+                "ip": self.controller_ip,
+                "port": self.controller_port,
+                "reachable": reachable,
+            },
+            "started_at": started_at_snapshot,
+            "uptime_seconds": uptime,
+            "host_count": len(hosts),
+            "switch_count": len(switches),
+            "link_count": link_count_snapshot,
+            "hosts": hosts,
+            "switches": switches,
+            "inter_switch_links": inter_switch_links,
+            "failed_links": failed_links,
+            "failed_switches": failed_switches,
+            "connected_switches": connected_snapshot,
+            "warnings": warnings_snapshot,
+            "last_error": last_error_snapshot,
+            "last_verify": last_verify_snapshot,
+        }
 
     def start(self, topology_data):
         spec = build_mininet_spec(
@@ -627,13 +667,19 @@ class MininetBridgeManager:
         return self.get_status()
 
     def stop(self):
+        already_idle = False
+        net = None
         with self._lock:
             if self._state == "idle" and self._net is None:
-                return self.get_status()
-            if self._state == "stopping":
+                already_idle = True
+            elif self._state == "stopping":
                 raise BridgeError("Mininet network is already stopping.", status_code=409)
-            net = self._net
-            self._state = "stopping"
+            else:
+                net = self._net
+                self._state = "stopping"
+
+        if already_idle:
+            return self.get_status()
 
         error = None
         if net is not None:
@@ -793,6 +839,153 @@ class MininetBridgeManager:
             self._last_verify = result
 
         return result
+
+    def get_telemetry(self):
+        """Return real-time Mininet status and actual OVS flow packet/byte counters."""
+        status = self.get_status()
+        if not status["running"]:
+            return {
+                "timestamp": _utc_now(),
+                "is_simulated": False,
+                "metrics_source": "mininet_live",
+                "measurement_method": "ovs_ofctl_dump_flows",
+                "running": False,
+                "counters_available": False,
+                "switch_flow_counters": [],
+                "total_explicit_packets": 0,
+                "total_explicit_bytes": 0,
+                "total_packets": 0,
+                "total_bytes": 0,
+                "status": status,
+            }
+
+        with self._lock:
+            switches = list(self._active_spec["switches"]) if self._active_spec else []
+            failed_switches = set(self._failed_switches)
+
+        active_switches = [sw for sw in switches if sw["id"] not in failed_switches]
+        counters = self._flow_collector(active_switches)
+
+        total_explicit_packets = 0
+        total_explicit_bytes = 0
+        total_packets = 0
+        total_bytes = 0
+        for sw in counters:
+            total_explicit_packets += sw.get("explicit_route_packets", 0)
+            total_explicit_bytes += sw.get("explicit_route_bytes", 0)
+            for flow in sw.get("flows", []):
+                total_packets += flow.get("n_packets", 0)
+                total_bytes += flow.get("n_bytes", 0)
+
+        return {
+            "timestamp": _utc_now(),
+            "is_simulated": False,
+            "metrics_source": "mininet_live",
+            "measurement_method": "ovs_ofctl_dump_flows",
+            "running": True,
+            "counters_available": True,
+            "switch_flow_counters": counters,
+            "total_explicit_packets": total_explicit_packets,
+            "total_explicit_bytes": total_explicit_bytes,
+            "total_packets": total_packets,
+            "total_bytes": total_bytes,
+            "status": status,
+        }
+
+    def measure_throughput(self, source_id, destination_id, duration=3):
+        """Measure real TCP throughput between two Mininet hosts using iperf3."""
+        if not isinstance(source_id, str) or not source_id.strip():
+            raise ValueError("'source_id' is required")
+        if not isinstance(destination_id, str) or not destination_id.strip():
+            raise ValueError("'destination_id' is required")
+        if source_id == destination_id:
+            raise ValueError("Source and destination hosts must be different")
+        if (
+            isinstance(duration, bool)
+            or not isinstance(duration, int)
+            or not (1 <= duration <= 10)
+        ):
+            raise ValueError("'duration' must be an integer between 1 and 10 seconds")
+
+        with self._lock:
+            if (
+                self._state != "running"
+                or self._net is None
+                or self._active_spec is None
+                or self._live_topology is None
+            ):
+                raise BridgeError("No live Mininet network is running.", status_code=409)
+
+            hosts_by_id = {h["id"]: h for h in self._live_topology["hosts"]}
+            src_info = hosts_by_id.get(source_id)
+            dst_info = hosts_by_id.get(destination_id)
+            if src_info is None or dst_info is None:
+                raise ValueError(
+                    f"Both '{source_id}' and '{destination_id}' must be active Mininet hosts"
+                )
+
+            net = self._net
+            switches = list(self._active_spec["switches"])
+
+        src_host = net.get(src_info["mn_name"])
+        dst_host = net.get(dst_info["mn_name"])
+        if src_host is None or dst_host is None:
+            raise BridgeError("Could not locate Mininet host objects for iperf3", status_code=500)
+
+        dst_ip = dst_info["ip"]
+        logger.info(
+            "Running live iperf3 TCP test: %s (%s) -> %s (%s), duration=%ds",
+            src_info["mn_name"],
+            src_info["ip"],
+            dst_info["mn_name"],
+            dst_ip,
+            duration,
+        )
+
+        server_proc = None
+        try:
+            server_proc = dst_host.popen(
+                ["iperf3", "-s", "-1", "-p", "5201"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            time.sleep(0.35)
+            raw_client = src_host.cmd(
+                f"iperf3 -c {dst_ip} -p 5201 -t {duration} -J"
+            )
+        except Exception as exc:
+            raise BridgeError(f"Failed to execute iperf3: {exc}", status_code=500) from exc
+        finally:
+            if server_proc is not None:
+                try:
+                    server_proc.terminate()
+                    server_proc.wait(timeout=2)
+                except Exception:
+                    try:
+                        server_proc.kill()
+                    except Exception:
+                        pass
+
+        metrics = parse_iperf3_json(raw_client)
+        counters = self._flow_collector(switches)
+
+        return {
+            "timestamp": _utc_now(),
+            "is_simulated": False,
+            "metrics_source": "mininet_live",
+            "source_id": source_id,
+            "destination_id": destination_id,
+            "source_mn_name": src_info["mn_name"],
+            "destination_mn_name": dst_info["mn_name"],
+            "source_ip": src_info["ip"],
+            "destination_ip": dst_ip,
+            **metrics,
+            "switch_flow_counters": counters,
+            "message": (
+                f"Live iperf3 {src_info['mn_name']} -> {dst_info['mn_name']}: "
+                f"{metrics['throughput_mbps']} Mbps ({metrics['duration_seconds']}s)."
+            ),
+        }
 
     def set_link_status(self, source_id, target_id, status):
         """Bring a real Mininet link down or up using net.configLinkStatus()."""
@@ -1048,6 +1241,10 @@ def create_bridge_server(manager, token, host=DEFAULT_BRIDGE_HOST, port=DEFAULT_
                 self._send_json(manager.get_status(), status_code=200)
                 return
 
+            if self.path == "/telemetry":
+                self._send_json(manager.get_telemetry(), status_code=200)
+                return
+
             self._send_json({"error": "Not found"}, status_code=404)
 
         def do_POST(self):  # noqa: N802
@@ -1078,6 +1275,16 @@ def create_bridge_server(manager, token, host=DEFAULT_BRIDGE_HOST, port=DEFAULT_
                         source_id=payload.get("source_id"),
                         destination_id=payload.get("destination_id"),
                         count=payload.get("count", 4),
+                    )
+                    self._send_json(result, status_code=200)
+                    return
+
+                if self.path == "/iperf-pair":
+                    payload = self._read_json_body()
+                    result = manager.measure_throughput(
+                        source_id=payload.get("source_id"),
+                        destination_id=payload.get("destination_id"),
+                        duration=payload.get("duration", 3),
                     )
                     self._send_json(result, status_code=200)
                     return
@@ -1126,7 +1333,9 @@ def create_bridge_server(manager, token, host=DEFAULT_BRIDGE_HOST, port=DEFAULT_
             except ValueError as exc:
                 self._send_json({"error": str(exc)}, status_code=400)
 
-    return ThreadingHTTPServer((host, port), BridgeRequestHandler)
+    server = ThreadingHTTPServer((host, port), BridgeRequestHandler)
+    server.daemon_threads = True
+    return server
 
 
 def parse_args(argv=None):
@@ -1159,9 +1368,15 @@ def parse_args(argv=None):
 
 
 def main(argv=None):
+    log_handlers = [logging.StreamHandler()]
+    try:
+        log_handlers.append(logging.FileHandler("/tmp/sdn_mininet_bridge.log"))
+    except OSError:
+        pass
     logging.basicConfig(
         level=logging.INFO,
         format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+        handlers=log_handlers,
     )
     args = parse_args(argv)
 
@@ -1171,6 +1386,20 @@ def main(argv=None):
             "./integration/start_mininet_service.sh"
         )
         return 1
+
+    lock_path = f"/tmp/sdn_mininet_bridge_{args.port}.lock"
+    lock_file = open(lock_path, "w", encoding="utf-8")
+    try:
+        fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        logger.error(
+            "Another Mininet bridge instance is already running on port %d. "
+            "Stop it first (sudo pkill -f integration.mininet_service && ./integration/stop_mininet.sh).",
+            args.port,
+        )
+        return 1
+    lock_file.write(f"{os.getpid()}\n")
+    lock_file.flush()
 
     try:
         token = load_bridge_token(token_file=args.token_file)

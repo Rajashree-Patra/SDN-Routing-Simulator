@@ -11,9 +11,11 @@ from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
+import time
 import urllib.error
 from urllib.parse import urlparse
 import urllib.request
+import uuid
 
 from flask import Blueprint, jsonify, request
 
@@ -39,12 +41,57 @@ _live_state = {
     "event_history": [],
 }
 
+MAX_ANALYTICS_SAMPLES = 60
+
+_analytics_session = {
+    "session_id": str(uuid.uuid4())[:8],
+    "started_at": datetime.now(timezone.utc).isoformat(),
+    "latency_samples": [],
+    "throughput_samples": [],
+    "counter_samples": [],
+    "reroute_durations_ms": [],
+    "comparisons": [],
+}
+
+
+def reset_analytics_session():
+    _analytics_session["session_id"] = str(uuid.uuid4())[:8]
+    _analytics_session["started_at"] = datetime.now(timezone.utc).isoformat()
+    _analytics_session["latency_samples"] = []
+    _analytics_session["throughput_samples"] = []
+    _analytics_session["counter_samples"] = []
+    _analytics_session["reroute_durations_ms"] = []
+    _analytics_session["comparisons"] = []
+
+
+def _append_bounded(lst, item, max_len=MAX_ANALYTICS_SAMPLES):
+    lst.append(item)
+    if len(lst) > max_len:
+        del lst[:-max_len]
+
+
+def _current_route_label():
+    active = _live_state["active_route"]
+    if not active or not active.get("path"):
+        return "unassigned"
+    return " -> ".join(active["path"])
+
+
+def _current_phase_tag():
+    if _live_state["reroute_count"] == 0:
+        return "initial"
+    active = _live_state["active_route"]
+    if active and active.get("status") == "unreachable":
+        return "failed"
+    return f"post_reroute_{_live_state['reroute_count']}"
+
 
 def reset_live_state():
     _live_state["active_route"] = None
     _live_state["previous_route"] = None
     _live_state["reroute_count"] = 0
     _live_state["event_history"] = []
+    reset_analytics_session()
 
 
 def _record_live_event(event_type, message, **details):
@@ -87,6 +134,7 @@ def _perform_live_reroute(reason, trigger_details):
     destination = active["destination"]
     route_key = active.get("route_key")
 
+    reroute_start = time.monotonic()
     engine = RoutingEngine(topology_manager.get_active_graph())
     result = engine.find_shortest_path(source, destination)
 
@@ -174,6 +222,18 @@ def _perform_live_reroute(reason, trigger_details):
             ctrl_body.get("error", "OS-Ken failed to install replacement route")
         )
 
+    reroute_time_ms = round((time.monotonic() - reroute_start) * 1000.0, 2)
+    _append_bounded(
+        _analytics_session["reroute_durations_ms"],
+        {
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+            "duration_ms": reroute_time_ms,
+            "reason": reason,
+            "previous_path": previous_path,
+            "new_path": new_path,
+        },
+    )
+
     _live_state["previous_route"] = dict(active)
     _live_state["reroute_count"] += 1
     _live_state["active_route"] = {
@@ -198,7 +258,7 @@ def _perform_live_reroute(reason, trigger_details):
     )
     _record_live_event(
         "live_route_rerouted",
-        f"Live OpenFlow route rerouted after {reason}: {' -> '.join(new_path)}.",
+        f"Live OpenFlow route rerouted after {reason} in {reroute_time_ms} ms: {' -> '.join(new_path)}.",
         source=source,
         destination=destination,
         previous_path=previous_path,
@@ -206,6 +266,7 @@ def _perform_live_reroute(reason, trigger_details):
         new_path=new_path,
         new_cost=result["total_cost"],
         hops=result["hops"],
+        reroute_time_ms=reroute_time_ms,
         reason=reason,
         **trigger_details,
     )
@@ -215,6 +276,7 @@ def _perform_live_reroute(reason, trigger_details):
         "previous_path": previous_path,
         "active_route": _live_state["active_route"],
         "hops": translated["hops"],
+        "reroute_time_ms": reroute_time_ms,
         "reroute_count": _live_state["reroute_count"],
     }
 
@@ -591,7 +653,6 @@ def verify_live_network():
 
     if status_code is None:
         return jsonify(body), 503
-
     return jsonify(body), status_code
 
 
@@ -769,7 +830,291 @@ def ping_live_pair():
     if status_code is None:
         return jsonify(body), 503
 
+    if status_code == 200:
+        active = _live_state["active_route"]
+        sample = {
+            "timestamp": body.get("timestamp") or datetime.now(timezone.utc).isoformat(),
+            "source": source,
+            "destination": destination,
+            "route_path": list(active["path"]) if active and active.get("path") else None,
+            "route_label": _current_route_label(),
+            "hops": active.get("hops") if active else None,
+            "cost": active.get("total_cost") if active else None,
+            "phase": _current_phase_tag(),
+            "rtt_min_ms": body.get("rtt_min_ms"),
+            "rtt_avg_ms": body.get("rtt_avg_ms"),
+            "rtt_max_ms": body.get("rtt_max_ms"),
+            "packet_loss_percent": body.get("packet_loss_percent"),
+            "passed": body.get("passed"),
+            "measurement_method": "mininet_icmp_ping",
+            "is_simulated": False,
+        }
+        _append_bounded(_analytics_session["latency_samples"], sample)
+        _append_bounded(
+            _analytics_session["comparisons"],
+            {
+                "timestamp": sample["timestamp"],
+                "kind": "latency",
+                "phase": sample["phase"],
+                "route_label": sample["route_label"],
+                "hops": sample["hops"],
+                "cost": sample["cost"],
+                "rtt_avg_ms": sample["rtt_avg_ms"],
+                "packet_loss_percent": sample["packet_loss_percent"],
+                "throughput_mbps": None,
+                "measurement_method": "mininet_icmp_ping",
+            },
+        )
+
     return jsonify(body), status_code
+
+
+@live_api.route("/api/live/throughput", methods=["POST"])
+def measure_live_throughput():
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return jsonify({"error": "Request body must be a JSON object"}), 400
+
+    source = data.get("source")
+    destination = data.get("destination")
+    duration = data.get("duration", 3)
+
+    if (
+        not isinstance(source, str)
+        or not source.strip()
+        or not isinstance(destination, str)
+        or not destination.strip()
+    ):
+        return jsonify({"error": "Valid 'source' and 'destination' host IDs are required"}), 400
+
+    if isinstance(duration, bool) or not isinstance(duration, int) or not (1 <= duration <= 10):
+        return jsonify({"error": "'duration' must be an integer between 1 and 10 seconds"}), 400
+
+    src_node = topology_manager.get_node(source)
+    dst_node = topology_manager.get_node(destination)
+    if src_node is None or dst_node is None:
+        return jsonify({"error": "Source or destination node not found"}), 404
+    if src_node["type"] != "host" or dst_node["type"] != "host":
+        return jsonify({"error": "Throughput measurement requires two host nodes"}), 400
+
+    try:
+        status_code, body = _call_bridge(
+            "/iperf-pair",
+            method="POST",
+            payload={
+                "source_id": source,
+                "destination_id": destination,
+                "duration": duration,
+            },
+            timeout=duration + 15,
+        )
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 500
+
+    if status_code is None:
+        return jsonify(body), 503
+
+    if status_code == 200:
+        active = _live_state["active_route"]
+        sample = {
+            "timestamp": body.get("timestamp") or datetime.now(timezone.utc).isoformat(),
+            "source": source,
+            "destination": destination,
+            "route_path": list(active["path"]) if active and active.get("path") else None,
+            "route_label": _current_route_label(),
+            "hops": active.get("hops") if active else None,
+            "cost": active.get("total_cost") if active else None,
+            "phase": _current_phase_tag(),
+            "throughput_mbps": body.get("throughput_mbps"),
+            "bytes_sent": body.get("bytes_sent"),
+            "bytes_received": body.get("bytes_received"),
+            "retransmits": body.get("retransmits"),
+            "duration_seconds": body.get("duration_seconds"),
+            "measurement_method": "iperf3_tcp",
+            "is_simulated": False,
+        }
+        _append_bounded(_analytics_session["throughput_samples"], sample)
+        _append_bounded(
+            _analytics_session["comparisons"],
+            {
+                "timestamp": sample["timestamp"],
+                "kind": "throughput",
+                "phase": sample["phase"],
+                "route_label": sample["route_label"],
+                "hops": sample["hops"],
+                "cost": sample["cost"],
+                "rtt_avg_ms": None,
+                "packet_loss_percent": None,
+                "throughput_mbps": sample["throughput_mbps"],
+                "measurement_method": "iperf3_tcp",
+            },
+        )
+
+    return jsonify(body), status_code
+
+
+@live_api.route("/api/live/telemetry", methods=["GET"])
+def get_live_telemetry():
+    try:
+        status_code, body = _call_bridge("/telemetry", method="GET", timeout=5)
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 500
+
+    if status_code is None:
+        return jsonify({
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+            "is_simulated": False,
+            "metrics_source": "mininet_live",
+            "measurement_method": "ovs_ofctl_dump_flows",
+            "running": False,
+            "counters_available": False,
+            "state": "bridge_offline",
+            "error": body.get("error"),
+            "switch_flow_counters": [],
+            "total_explicit_packets": 0,
+            "total_explicit_bytes": 0,
+            "total_packets": 0,
+            "total_bytes": 0,
+        }), 200
+
+    if status_code == 404:
+        # Older bridge process without /telemetry: report honestly without faking counters.
+        _, st_body = _call_bridge("/status", method="GET", timeout=3)
+        return jsonify({
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+            "is_simulated": False,
+            "metrics_source": "mininet_live",
+            "measurement_method": "ovs_ofctl_dump_flows",
+            "running": bool(st_body.get("running")) if isinstance(st_body, dict) else False,
+            "counters_available": False,
+            "error": "Running Mininet bridge predates /telemetry endpoint; restart bridge to enable live OVS counter polling.",
+            "switch_flow_counters": [],
+            "total_explicit_packets": 0,
+            "total_explicit_bytes": 0,
+            "total_packets": 0,
+            "total_bytes": 0,
+            "status": st_body if isinstance(st_body, dict) else None,
+        }), 200
+
+    if status_code == 200 and body.get("running") and body.get("counters_available"):
+        _append_bounded(
+            _analytics_session["counter_samples"],
+            {
+                "timestamp": body.get("timestamp"),
+                "total_explicit_packets": body.get("total_explicit_packets", 0),
+                "total_explicit_bytes": body.get("total_explicit_bytes", 0),
+                "total_packets": body.get("total_packets", 0),
+                "total_bytes": body.get("total_bytes", 0),
+            },
+        )
+
+    return jsonify(body), status_code
+
+
+@live_api.route("/api/live/analytics", methods=["GET"])
+def get_live_analytics():
+    events = list(_live_state["event_history"])
+    link_failures = sum(1 for e in events if e["type"] == "live_link_failed")
+    switch_failures = sum(1 for e in events if e["type"] == "live_switch_failed")
+    link_restores = sum(1 for e in events if e["type"] == "live_link_restored")
+    switch_restores = sum(1 for e in events if e["type"] == "live_switch_restored")
+    routes_lost = sum(1 for e in events if e["type"] == "live_route_lost")
+
+    reroute_durations = [
+        item["duration_ms"] for item in _analytics_session["reroute_durations_ms"]
+    ]
+    avg_reroute_ms = (
+        round(sum(reroute_durations) / len(reroute_durations), 2)
+        if reroute_durations
+        else None
+    )
+    last_reroute_ms = reroute_durations[-1] if reroute_durations else None
+
+    active_route = _live_state["active_route"]
+    total_switches = sum(
+        1 for n in topology_manager.nodes.values() if n["type"] == "switch"
+    )
+    failed_switches = sum(
+        1
+        for n in topology_manager.nodes.values()
+        if n["type"] == "switch" and n["status"] == "down"
+    )
+    total_links = len(topology_manager.links)
+    failed_links = sum(1 for l in topology_manager.links if l["status"] == "down")
+
+    total_elements = total_switches + total_links
+    up_elements = (total_switches - failed_switches) + (total_links - failed_links)
+    availability_pct = (
+        round((up_elements / total_elements) * 100.0, 1)
+        if total_elements > 0
+        else None
+    )
+
+    lat_samples = list(_analytics_session["latency_samples"])
+    valid_rtts = [
+        s["rtt_avg_ms"] for s in lat_samples if s.get("rtt_avg_ms") is not None
+    ]
+    avg_latency_ms = (
+        round(sum(valid_rtts) / len(valid_rtts), 3) if valid_rtts else None
+    )
+
+    tp_samples = list(_analytics_session["throughput_samples"])
+    valid_tps = [
+        s["throughput_mbps"] for s in tp_samples if s.get("throughput_mbps") is not None
+    ]
+    avg_throughput_mbps = (
+        round(sum(valid_tps) / len(valid_tps), 2) if valid_tps else None
+    )
+
+    return jsonify({
+        "is_simulated": False,
+        "metrics_source": "mininet_live",
+        "session_id": _analytics_session["session_id"],
+        "session_started_at": _analytics_session["started_at"],
+        "measurement_methods": {
+            "latency": "mininet_icmp_ping",
+            "throughput": "iperf3_tcp",
+            "packet_and_byte_counters": "ovs_ofctl_dump_flows",
+            "reroute_time": "controller_api_wall_time_ms",
+            "availability": "topology_up_element_ratio",
+        },
+        "summary": {
+            "availability_percent": availability_pct,
+            "total_switches": total_switches,
+            "failed_switches": failed_switches,
+            "total_links": total_links,
+            "failed_links": failed_links,
+            "link_failures": link_failures,
+            "switch_failures": switch_failures,
+            "link_restores": link_restores,
+            "switch_restores": switch_restores,
+            "routes_lost": routes_lost,
+            "reroute_count": _live_state["reroute_count"],
+            "avg_reroute_time_ms": avg_reroute_ms,
+            "last_reroute_time_ms": last_reroute_ms,
+            "avg_latency_ms": avg_latency_ms,
+            "avg_throughput_mbps": avg_throughput_mbps,
+            "current_hops": active_route.get("hops") if active_route else None,
+            "current_cost": active_route.get("total_cost") if active_route else None,
+            "route_status": active_route.get("status") if active_route else "none",
+        },
+        "latency_samples": lat_samples,
+        "throughput_samples": tp_samples,
+        "counter_samples": list(_analytics_session["counter_samples"]),
+        "reroute_durations": list(_analytics_session["reroute_durations_ms"]),
+        "comparisons": list(_analytics_session["comparisons"]),
+        "event_history": events,
+    })
+
+
+@live_api.route("/api/live/analytics/reset", methods=["POST"])
+def reset_live_analytics():
+    reset_analytics_session()
+    return jsonify({
+        "status": "reset",
+        "session_id": _analytics_session["session_id"],
+        "session_started_at": _analytics_session["started_at"],
+    })
 
 
 @live_api.route("/api/live/flows", methods=["GET"])

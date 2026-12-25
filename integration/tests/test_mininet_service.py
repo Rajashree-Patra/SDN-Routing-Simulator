@@ -12,6 +12,7 @@ from integration.mininet_service import (
     MininetBridgeManager,
     create_bridge_server,
     introspect_network,
+    parse_iperf3_json,
     parse_ovs_dump_flows,
     parse_ping_metrics,
 )
@@ -176,6 +177,15 @@ class MininetBridgeServiceTests(unittest.TestCase):
                 self.assertEqual(code2, 401)
 
     def test_full_lifecycle_start_verify_stop_and_single_instance(self):
+        # Calling /stop when already idle must not deadlock
+        code, idle_stop = make_request(
+            f"{self.base_url}/stop",
+            method="POST",
+            token=self.token,
+        )
+        self.assertEqual(code, 200)
+        self.assertEqual(idle_stop["state"], "idle")
+
         code, status = make_request(f"{self.base_url}/status", token=self.token)
         self.assertEqual(code, 200)
         self.assertEqual(status["state"], "idle")
@@ -541,6 +551,66 @@ class MininetBridgeServiceTests(unittest.TestCase):
         )
         self.assertEqual(code, 200)
         self.assertEqual(rs["switch"]["status"], "up")
+
+    def test_parse_iperf3_json_and_telemetry_and_iperf_endpoints(self):
+        raw_ok = json.dumps({
+            "end": {
+                "sum_sent": {"bytes": 125000000, "seconds": 3.0, "bits_per_second": 333333333.3, "retransmits": 0},
+                "sum_received": {"bytes": 124900000, "seconds": 3.001, "bits_per_second": 332900000.0},
+            }
+        })
+        parsed = parse_iperf3_json(raw_ok)
+        self.assertEqual(parsed["throughput_mbps"], 332.9)
+        self.assertEqual(parsed["measurement_method"], "iperf3_tcp")
+        self.assertEqual(parsed["retransmits"], 0)
+
+        with self.assertRaises(ValueError):
+            parse_iperf3_json(json.dumps({"error": "unable to connect"}))
+
+        # Telemetry when idle reports counters_available=False honestly
+        code, idle_tel = make_request(f"{self.base_url}/telemetry", token=self.token)
+        self.assertEqual(code, 200)
+        self.assertFalse(idle_tel["running"])
+        self.assertFalse(idle_tel["counters_available"])
+
+        # Start and check live telemetry + /iperf-pair
+        make_request(
+            f"{self.base_url}/start",
+            method="POST",
+            payload=sample_topology(),
+            token=self.token,
+        )
+        code, live_tel = make_request(f"{self.base_url}/telemetry", token=self.token)
+        self.assertEqual(code, 200)
+        self.assertTrue(live_tel["running"])
+        self.assertTrue(live_tel["counters_available"])
+        self.assertEqual(live_tel["total_explicit_packets"], 4)
+
+        h1_node = self.fake_net.get("h1")
+        h2_node = self.fake_net.get("h2")
+        fake_proc = MagicMock()
+        h2_node.popen = MagicMock(return_value=fake_proc)
+        h1_node.cmd = MagicMock(return_value=raw_ok)
+
+        code, tp = make_request(
+            f"{self.base_url}/iperf-pair",
+            method="POST",
+            payload={"source_id": "host-1", "destination_id": "host-2", "duration": 3},
+            token=self.token,
+        )
+        self.assertEqual(code, 200)
+        self.assertEqual(tp["throughput_mbps"], 332.9)
+        self.assertFalse(tp["is_simulated"])
+        fake_proc.terminate.assert_called_once()
+
+        # Invalid duration returns 400
+        code_bad, _ = make_request(
+            f"{self.base_url}/iperf-pair",
+            method="POST",
+            payload={"source_id": "host-1", "destination_id": "host-2", "duration": 99},
+            token=self.token,
+        )
+        self.assertEqual(code_bad, 400)
 
 
 if __name__ == "__main__":

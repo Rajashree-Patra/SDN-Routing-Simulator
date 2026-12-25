@@ -459,6 +459,91 @@ class LiveApiTests(unittest.TestCase):
             )
         self.assertEqual(rs.status_code, 200)
 
+    def test_analytics_session_throughput_telemetry_and_reset(self):
+        self.client.post("/api/topology", json=diamond_topology())
+
+        # Record a real-labeled ping sample
+        with patch(
+            "backend.controllers.live_controller._call_bridge",
+            return_value=(
+                200,
+                {
+                    "timestamp": "2026-12-25T12:00:00+00:00",
+                    "is_simulated": False,
+                    "metrics_source": "mininet_live",
+                    "passed": True,
+                    "packet_loss_percent": 0.0,
+                    "rtt_min_ms": 0.05,
+                    "rtt_avg_ms": 0.12,
+                    "rtt_max_ms": 0.25,
+                },
+            ),
+        ):
+            self.assertEqual(
+                self.client.post(
+                    "/api/live/ping-pair",
+                    json={"source": "host-1", "destination": "host-2"},
+                ).status_code,
+                200,
+            )
+
+        # Reject invalid duration on throughput
+        bad_tp = self.client.post(
+            "/api/live/throughput",
+            json={"source": "host-1", "destination": "host-2", "duration": 0},
+        )
+        self.assertEqual(bad_tp.status_code, 400)
+
+        # Record throughput sample
+        with patch(
+            "backend.controllers.live_controller._call_bridge",
+            return_value=(
+                200,
+                {
+                    "timestamp": "2026-12-25T12:00:05+00:00",
+                    "is_simulated": False,
+                    "metrics_source": "mininet_live",
+                    "throughput_mbps": 450.5,
+                    "bytes_sent": 100000,
+                    "bytes_received": 100000,
+                    "retransmits": 0,
+                    "duration_seconds": 3.0,
+                    "measurement_method": "iperf3_tcp",
+                },
+            ),
+        ):
+            tp_res = self.client.post(
+                "/api/live/throughput",
+                json={"source": "host-1", "destination": "host-2", "duration": 3},
+            )
+        self.assertEqual(tp_res.status_code, 200)
+
+        # Telemetry offline returns counters_available=False honestly
+        with patch(
+            "backend.controllers.live_controller._call_bridge",
+            return_value=(None, {"error": "bridge offline"}),
+        ):
+            tel_res = self.client.get("/api/live/telemetry")
+        self.assertEqual(tel_res.status_code, 200)
+        self.assertFalse(tel_res.json["counters_available"])
+
+        # Analytics aggregates both samples with explicit methods
+        analytics = self.client.get("/api/live/analytics").json
+        self.assertFalse(analytics["is_simulated"])
+        self.assertEqual(analytics["measurement_methods"]["latency"], "mininet_icmp_ping")
+        self.assertEqual(analytics["measurement_methods"]["throughput"], "iperf3_tcp")
+        self.assertEqual(analytics["summary"]["avg_latency_ms"], 0.12)
+        self.assertEqual(analytics["summary"]["avg_throughput_mbps"], 450.5)
+        self.assertEqual(len(analytics["comparisons"]), 2)
+
+        # Reset session clears samples cleanly
+        reset_res = self.client.post("/api/live/analytics/reset")
+        self.assertEqual(reset_res.status_code, 200)
+        after_reset = self.client.get("/api/live/analytics").json
+        self.assertEqual(after_reset["latency_samples"], [])
+        self.assertEqual(after_reset["throughput_samples"], [])
+        self.assertEqual(after_reset["comparisons"], [])
+
 
 if __name__ == "__main__":
     unittest.main()

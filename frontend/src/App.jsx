@@ -34,10 +34,15 @@ import {
   restoreLiveLink as apiRestoreLiveLink,
   failLiveSwitch as apiFailLiveSwitch,
   restoreLiveSwitch as apiRestoreLiveSwitch,
+  getLiveAnalytics as apiGetLiveAnalytics,
+  resetLiveAnalytics as apiResetLiveAnalytics,
+  getLiveTelemetry as apiGetLiveTelemetry,
+  measureLiveThroughput as apiMeasureLiveThroughput,
 } from "./api";
 import PacketEdge from "./components/PacketEdge";
 import MetricsDashboard from "./components/MetricsDashboard";
 import LiveMininetPanel from "./components/LiveMininetPanel";
+import AnalyticsDashboard from "./components/AnalyticsDashboard";
 
 const EDGE_TYPES = {
   packetEdge: PacketEdge,
@@ -194,6 +199,10 @@ function App() {
   const [metrics, setMetrics] = useState(null);
   const [liveStatus, setLiveStatus] = useState(null);
   const [liveMetrics, setLiveMetrics] = useState(null);
+  const [liveAnalytics, setLiveAnalytics] = useState(null);
+  const [liveTelemetry, setLiveTelemetry] = useState(null);
+  const [analyticsAutoRefresh, setAnalyticsAutoRefresh] = useState(true);
+  const [analyticsError, setAnalyticsError] = useState(null);
   const [liveError, setLiveError] = useState(null);
   const [isLiveBusy, setIsLiveBusy] = useState(false);
   const [installedLiveRoute, setInstalledLiveRoute] = useState(null);
@@ -285,14 +294,36 @@ function App() {
     }
   }, []);
 
+  const refreshAnalytics = useCallback(async () => {
+    try {
+      const [analyticsRes, telemetryRes] = await Promise.all([
+        apiGetLiveAnalytics(),
+        apiGetLiveTelemetry(),
+      ]);
+      setLiveAnalytics(analyticsRes.data);
+      setLiveTelemetry(telemetryRes.data);
+      setAnalyticsError(null);
+    } catch (error) {
+      setAnalyticsError(
+        error.response?.data?.error ||
+          "Unable to fetch real-time analytics from backend."
+      );
+    }
+  }, []);
+
   const refreshLiveStatus = useCallback(async () => {
     try {
-      const [statusRes, metricsRes] = await Promise.all([
-        apiGetLiveStatus(),
-        apiGetLiveMetrics().catch(() => null),
-      ]);
+      const [statusRes, metricsRes, analyticsRes, telemetryRes] =
+        await Promise.all([
+          apiGetLiveStatus(),
+          apiGetLiveMetrics().catch(() => null),
+          apiGetLiveAnalytics().catch(() => null),
+          apiGetLiveTelemetry().catch(() => null),
+        ]);
       setLiveStatus(statusRes.data);
       if (metricsRes) setLiveMetrics(metricsRes.data);
+      if (analyticsRes) setLiveAnalytics(analyticsRes.data);
+      if (telemetryRes) setLiveTelemetry(telemetryRes.data);
       setLiveError(null);
       return statusRes.data;
     } catch (error) {
@@ -304,6 +335,27 @@ function App() {
       return null;
     }
   }, []);
+
+  // Periodic lightweight telemetry refresh only when a live network is running
+  useEffect(() => {
+    if (!analyticsAutoRefresh || !liveStatus?.running) {
+      return undefined;
+    }
+
+    const intervalId = setInterval(() => {
+      Promise.all([apiGetLiveAnalytics(), apiGetLiveTelemetry()])
+        .then(([analyticsRes, telemetryRes]) => {
+          setLiveAnalytics(analyticsRes.data);
+          setLiveTelemetry(telemetryRes.data);
+          setAnalyticsError(null);
+        })
+        .catch(() => {
+          // Keep existing snapshot; explicit refresh surfaces errors.
+        });
+    }, 3000);
+
+    return () => clearInterval(intervalId);
+  }, [analyticsAutoRefresh, liveStatus?.running]);
 
   useEffect(() => {
     let active = true;
@@ -932,6 +984,7 @@ function App() {
     try {
       const response = await apiPingLivePair(source, destination, 4);
       setLivePingResult(response.data);
+      await refreshAnalytics();
       showStatus(
         response.data.message,
         response.data.passed ? "success" : "error"
@@ -940,6 +993,43 @@ function App() {
       const message =
         error.response?.data?.error || "Real Mininet host-to-host ping failed.";
       setLiveError(message);
+    } finally {
+      setIsLiveBusy(false);
+    }
+  };
+
+  const handleMeasureThroughput = async () => {
+    if (!source || !destination || source === destination) {
+      setAnalyticsError("Select two different hosts as Source and Destination.");
+      return;
+    }
+
+    setIsLiveBusy(true);
+    setAnalyticsError(null);
+    try {
+      const response = await apiMeasureLiveThroughput(source, destination, 3);
+      await refreshAnalytics();
+      showStatus(response.data.message, "success");
+    } catch (error) {
+      setAnalyticsError(
+        error.response?.data?.error || "Real iperf3 throughput measurement failed."
+      );
+    } finally {
+      setIsLiveBusy(false);
+    }
+  };
+
+  const handleResetAnalytics = async () => {
+    setIsLiveBusy(true);
+    setAnalyticsError(null);
+    try {
+      await apiResetLiveAnalytics();
+      await refreshAnalytics();
+      showStatus("Analytics session history reset.", "info");
+    } catch (error) {
+      setAnalyticsError(
+        error.response?.data?.error || "Could not reset analytics session."
+      );
     } finally {
       setIsLiveBusy(false);
     }
@@ -1431,6 +1521,21 @@ function App() {
             onRestoreLiveLink={handleRestoreLiveLink}
             onFailLiveSwitch={handleFailLiveSwitch}
             onRestoreLiveSwitch={handleRestoreLiveSwitch}
+          />
+
+          <AnalyticsDashboard
+            analytics={liveAnalytics}
+            telemetry={liveTelemetry}
+            isLiveRunning={Boolean(liveStatus?.running)}
+            isBusy={isLiveBusy}
+            autoRefresh={analyticsAutoRefresh}
+            selectedSource={source}
+            selectedDestination={destination}
+            analyticsError={analyticsError}
+            onToggleAutoRefresh={() => setAnalyticsAutoRefresh((prev) => !prev)}
+            onRefresh={refreshAnalytics}
+            onMeasureThroughput={handleMeasureThroughput}
+            onResetSession={handleResetAnalytics}
           />
         </main>
       </div>
