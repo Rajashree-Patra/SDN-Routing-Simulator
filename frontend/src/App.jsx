@@ -1,14 +1,29 @@
-import { useCallback, useEffect, useState } from "react";
-import { Monitor, Network, Router, Server, Shield } from "lucide-react";
+import { useCallback, useEffect, useRef, useState } from "react";
+import {
+  ChevronDown,
+  ChevronUp,
+  GitCommitHorizontal,
+  LayoutGrid,
+  Maximize2,
+  MousePointer,
+  Redo2,
+  Save,
+  Trash2,
+  Undo2,
+  X,
+  ZoomIn,
+  ZoomOut,
+} from "lucide-react";
 
 import {
   ReactFlow,
+  ReactFlowProvider,
   Background,
-  Controls,
   MiniMap,
   addEdge,
   useNodesState,
   useEdgesState,
+  useReactFlow,
 } from "@xyflow/react";
 
 import "@xyflow/react/dist/style.css";
@@ -40,11 +55,17 @@ import {
   getLiveTelemetry as apiGetLiveTelemetry,
   measureLiveThroughput as apiMeasureLiveThroughput,
 } from "./api";
+
 import PacketEdge from "./components/PacketEdge";
 import DeviceNode from "./components/DeviceNode";
+import NodeContextMenu from "./components/NodeContextMenu";
+import TopNavBar from "./components/TopNavBar";
+import LeftPalette from "./components/LeftPalette";
+import RightInspector from "./components/RightInspector";
 import MetricsDashboard from "./components/MetricsDashboard";
 import LiveMininetPanel from "./components/LiveMininetPanel";
 import AnalyticsDashboard from "./components/AnalyticsDashboard";
+import { autoArrangeNodes, findNextAvailablePosition } from "./utils/layout";
 
 const NODE_TYPES = {
   deviceNode: DeviceNode,
@@ -54,54 +75,15 @@ const EDGE_TYPES = {
   packetEdge: PacketEdge,
 };
 
-const NODE_PLACEMENT = {
-  startX: 40,
-  startY: 40,
-  stepX: 165,
-  stepY: 95,
-  columns: 5,
-  minClearanceX: 140,
-  minClearanceY: 82,
+const DEVICE_LABELS = {
+  host: "Host",
+  server: "Server",
+  switch: "Switch",
+  router: "Router",
+  firewall: "Firewall",
 };
 
-const getChangeList = (changes) => {
-  if (Array.isArray(changes)) return changes;
-  if (changes && typeof changes.toArray === "function") {
-    return changes.toArray();
-  }
-  return [];
-};
-
-const hasPositionCollision = (candidate, existingNodes) =>
-  existingNodes.some(
-    (node) =>
-      Math.abs((node.position?.x ?? 0) - candidate.x) <
-        NODE_PLACEMENT.minClearanceX &&
-      Math.abs((node.position?.y ?? 0) - candidate.y) <
-        NODE_PLACEMENT.minClearanceY
-  );
-
-const findNextAvailablePosition = (existingNodes) => {
-  const maxRows = 20;
-
-  for (let row = 0; row < maxRows; row += 1) {
-    for (let col = 0; col < NODE_PLACEMENT.columns; col += 1) {
-      const candidate = {
-        x: NODE_PLACEMENT.startX + col * NODE_PLACEMENT.stepX,
-        y: NODE_PLACEMENT.startY + row * NODE_PLACEMENT.stepY,
-      };
-
-      if (!hasPositionCollision(candidate, existingNodes)) {
-        return candidate;
-      }
-    }
-  }
-
-  return {
-    x: NODE_PLACEMENT.startX + (existingNodes.length % NODE_PLACEMENT.columns) * NODE_PLACEMENT.stepX,
-    y: NODE_PLACEMENT.startY + Math.floor(existingNodes.length / NODE_PLACEMENT.columns) * NODE_PLACEMENT.stepY,
-  };
-};
+const MAX_HISTORY = 40;
 
 let nodeCounters = {
   host: 1,
@@ -115,7 +97,16 @@ const makeEdgeKey = (a, b) => [a, b].sort().join("::");
 
 const getNodeType = (node) => node.data?.nodeType || node.id.split("-")[0];
 
-const getNodeBaseLabel = (node) => node.data?.baseLabel || node.data?.label || node.id;
+const getNodeBaseLabel = (node) =>
+  node.data?.baseLabel || node.data?.label || node.id;
+
+const getChangeList = (changes) => {
+  if (Array.isArray(changes)) return changes;
+  if (changes && typeof changes.toArray === "function") {
+    return changes.toArray();
+  }
+  return [];
+};
 
 const buildEdgeStyle = (isDown, isOnRoute) => {
   if (isDown) {
@@ -123,22 +114,22 @@ const buildEdgeStyle = (isDown, isOnRoute) => {
       stroke: "#ef4444",
       strokeWidth: 2.5,
       strokeDasharray: "6 4",
-      opacity: 0.85,
+      opacity: 0.9,
     };
   }
 
   if (isOnRoute) {
     return {
-      stroke: "#22c55e",
-      strokeWidth: 4,
+      stroke: "#3b82f6",
+      strokeWidth: 3.5,
       opacity: 1,
     };
   }
 
   return {
-    stroke: "#64748b",
-    strokeWidth: 1.5,
-    opacity: 1,
+    stroke: "#38bdf8",
+    strokeWidth: 1.75,
+    opacity: 0.55,
   };
 };
 
@@ -157,15 +148,45 @@ const findRouteHop = (path, edgeSource, edgeTarget) => {
   return null;
 };
 
-function App() {
+const cloneGraphSnapshot = (nodes, edges) => ({
+  nodes: nodes.map((n) => ({
+    ...n,
+    position: { ...n.position },
+    data: { ...n.data },
+  })),
+  edges: edges.map((e) => ({
+    ...e,
+    style: e.style ? { ...e.style } : undefined,
+    data: { ...e.data },
+  })),
+});
+
+function SimulatorWorkspace() {
+  const { zoomIn, zoomOut, fitView, screenToFlowPosition } = useReactFlow();
+  const canvasWrapperRef = useRef(null);
+
   const [nodes, setNodes, onNodesChange] = useNodesState([]);
   const [edges, setEdges, onEdgesChange] = useEdgesState([]);
 
+  const [historyPast, setHistoryPast] = useState([]);
+  const [historyFuture, setHistoryFuture] = useState([]);
+
+  const [topologyName, setTopologyName] = useState("sdn-campus-fabric");
+  const [activeView, setActiveView] = useState("designer");
+  const [activeTool, setActiveTool] = useState("select");
+
+  const [leftCollapsed, setLeftCollapsed] = useState(false);
+  const [rightCollapsed, setRightCollapsed] = useState(false);
+  const [bottomExpanded, setBottomExpanded] = useState(true);
+  const [activeBottomTab, setActiveBottomTab] = useState("live");
+  const [settingsOpen, setSettingsOpen] = useState(false);
+
   const [source, setSource] = useState("");
   const [destination, setDestination] = useState("");
-
+  const [selectedNodeId, setSelectedNodeId] = useState("");
   const [selectedLinkKey, setSelectedLinkKey] = useState("");
   const [selectedSwitchId, setSelectedSwitchId] = useState("");
+  const [contextMenu, setContextMenu] = useState(null);
 
   const [routeResult, setRouteResult] = useState(null);
   const [availableRoutes, setAvailableRoutes] = useState([]);
@@ -183,8 +204,7 @@ function App() {
   const [isLiveBusy, setIsLiveBusy] = useState(false);
   const [installedLiveRoute, setInstalledLiveRoute] = useState(null);
   const [livePingResult, setLivePingResult] = useState(null);
-  const [activeBottomTab, setActiveBottomTab] = useState("live");
-  const [selectedNodeId, setSelectedNodeId] = useState("");
+
   const [statusMessage, setStatusMessage] = useState(null);
   const [topologyDirty, setTopologyDirty] = useState(false);
   const [isClearing, setIsClearing] = useState(false);
@@ -198,9 +218,18 @@ function App() {
     [nodes]
   );
 
-  const showStatus = (text, tone = "info") => {
+  const showStatus = useCallback((text, tone = "info") => {
     setStatusMessage({ text, tone });
-  };
+  }, []);
+
+  const pushHistorySnapshot = useCallback(
+    (snapNodes, snapEdges) => {
+      const snap = cloneGraphSnapshot(snapNodes, snapEdges);
+      setHistoryPast((prev) => [...prev.slice(-(MAX_HISTORY - 1)), snap]);
+      setHistoryFuture([]);
+    },
+    []
+  );
 
   const applyVisualState = useCallback(
     (path, failedLinkSet, failedSwitchSet, animatePacket) => {
@@ -314,7 +343,30 @@ function App() {
     }
   }, []);
 
-  // Periodic lightweight telemetry refresh only when a live network is running
+  useEffect(() => {
+    let active = true;
+
+    apiGetMetrics()
+      .then((response) => {
+        if (active) setMetrics(response.data);
+      })
+      .catch((error) => {
+        console.error("Failed to fetch initial metrics:", error);
+      });
+
+    apiGetLiveStatus()
+      .then((response) => {
+        if (active) setLiveStatus(response.data);
+      })
+      .catch((error) => {
+        if (active) setLiveStatus(error.response?.data || null);
+      });
+
+    return () => {
+      active = false;
+    };
+  }, []);
+
   useEffect(() => {
     if (!analyticsAutoRefresh || !liveStatus?.running) {
       return undefined;
@@ -327,45 +379,12 @@ function App() {
           setLiveTelemetry(telemetryRes.data);
           setAnalyticsError(null);
         })
-        .catch(() => {
-          // Keep existing snapshot; explicit refresh surfaces errors.
-        });
+        .catch(() => {});
     }, 3000);
 
     return () => clearInterval(intervalId);
   }, [analyticsAutoRefresh, liveStatus?.running]);
 
-  useEffect(() => {
-    let active = true;
-
-    apiGetMetrics()
-      .then((response) => {
-        if (active) {
-          setMetrics(response.data);
-        }
-      })
-      .catch((error) => {
-        console.error("Failed to fetch initial metrics:", error);
-      });
-
-    apiGetLiveStatus()
-      .then((response) => {
-        if (active) {
-          setLiveStatus(response.data);
-        }
-      })
-      .catch((error) => {
-        if (active) {
-          setLiveStatus(error.response?.data || null);
-        }
-      });
-
-    return () => {
-      active = false;
-    };
-  }, []);
-
-  // Keep edge packet animation in sync when toggle changes
   useEffect(() => {
     setEdges((currentEdges) =>
       currentEdges.map((edge) => ({
@@ -390,14 +409,10 @@ function App() {
     return { failedLinks, failedSwitches };
   };
 
-  // Highlight a selected route without clearing current failure visuals
   const highlightRoute = useCallback(
     (path) => {
       setActivePath(path);
-
-      const { failedLinks, failedSwitches } =
-        getFailureSetsFromMetrics(metrics);
-
+      const { failedLinks, failedSwitches } = getFailureSetsFromMetrics(metrics);
       applyVisualState(path, failedLinks, failedSwitches, packetAnimationEnabled);
     },
     [applyVisualState, metrics, packetAnimationEnabled]
@@ -420,15 +435,12 @@ function App() {
     setTopologyDirty(false);
     applyVisualState(null, new Set(), new Set(), packetAnimationEnabled);
     setActivePath(null);
-    await refreshMetrics();
+    await Promise.all([refreshMetrics(), refreshLiveStatus()]);
     return response;
   };
 
-  // Only sync topology to backend when graph structure/weights actually changed
   const ensureTopologySynced = async () => {
-    if (!topologyDirty) {
-      return;
-    }
+    if (!topologyDirty) return;
 
     const hasFailures =
       (metrics?.topology_summary?.failed_link_count ?? 0) > 0 ||
@@ -436,7 +448,7 @@ function App() {
 
     if (hasFailures) {
       showStatus(
-        "Topology changes were saved to the backend, resetting prior simulated failures.",
+        "Topology changes saved to backend, resetting prior simulated failures.",
         "warning"
       );
     }
@@ -444,51 +456,288 @@ function App() {
     await syncTopology();
   };
 
-  // Wrap React Flow change handlers to track structural edits
-  // (@xyflow/react v13 passes a Changeset object rather than a plain array)
+  const clearRouteSelectionState = useCallback(() => {
+    setRouteResult(null);
+    setAvailableRoutes([]);
+    setActivePath(null);
+  }, []);
+
+  const deleteDeviceById = useCallback(
+    (nodeId) => {
+      if (!nodeId) return;
+      pushHistorySnapshot(nodes, edges);
+
+      setNodes((curr) => curr.filter((n) => n.id !== nodeId));
+      setEdges((curr) =>
+        curr.filter((e) => e.source !== nodeId && e.target !== nodeId)
+      );
+
+      if (selectedNodeId === nodeId) setSelectedNodeId("");
+      if (source === nodeId) setSource("");
+      if (destination === nodeId) setDestination("");
+      if (selectedSwitchId === nodeId) setSelectedSwitchId("");
+
+      setContextMenu(null);
+      setTopologyDirty(true);
+      clearRouteSelectionState();
+      showStatus(`Removed device '${nodeId}' and its connected links.`, "info");
+    },
+    [
+      clearRouteSelectionState,
+      destination,
+      edges,
+      nodes,
+      pushHistorySnapshot,
+      selectedNodeId,
+      selectedSwitchId,
+      setEdges,
+      setNodes,
+      showStatus,
+      source,
+    ]
+  );
+
+  const deleteEdgeById = useCallback(
+    (edgeId) => {
+      if (!edgeId) return;
+      pushHistorySnapshot(nodes, edges);
+      setEdges((curr) => curr.filter((e) => e.id !== edgeId));
+      setTopologyDirty(true);
+      clearRouteSelectionState();
+      showStatus("Removed network link.", "info");
+    },
+    [clearRouteSelectionState, edges, nodes, pushHistorySnapshot, setEdges, showStatus]
+  );
+
+  const renameDeviceById = useCallback(
+    (nodeId) => {
+      const target = nodes.find((n) => n.id === nodeId);
+      if (!target) return;
+
+      const currentLabel = getNodeBaseLabel(target);
+      const nextLabel = window.prompt("Enter new device name:", currentLabel);
+      if (nextLabel === null) return;
+
+      const trimmed = nextLabel.trim();
+      if (!trimmed) {
+        alert("Device name cannot be empty.");
+        return;
+      }
+
+      pushHistorySnapshot(nodes, edges);
+      setNodes((curr) =>
+        curr.map((n) =>
+          n.id === nodeId
+            ? {
+                ...n,
+                data: {
+                  ...n.data,
+                  baseLabel: trimmed,
+                  label:
+                    n.data?.status === "down" ? `${trimmed} (DOWN)` : trimmed,
+                },
+              }
+            : n
+        )
+      );
+      setTopologyDirty(true);
+      showStatus(`Renamed '${currentLabel}' to '${trimmed}'.`, "info");
+    },
+    [edges, nodes, pushHistorySnapshot, setNodes, showStatus]
+  );
+
+  const duplicateDeviceById = useCallback(
+    (nodeId) => {
+      const target = nodes.find((n) => n.id === nodeId);
+      if (!target) return;
+      if (nodes.length >= 40) {
+        alert("Maximum limit of 40 network nodes reached!");
+        return;
+      }
+
+      const type = getNodeType(target);
+      const count = nodeCounters[type]++;
+      const newId = `${type}-${count}`;
+      const baseLabel = `${DEVICE_LABELS[type] || "Device"} ${count}`;
+
+      pushHistorySnapshot(nodes, edges);
+      const candidate = {
+        x: (target.position?.x ?? 100) + 45,
+        y: (target.position?.y ?? 100) + 45,
+      };
+
+      const newNode = {
+        id: newId,
+        type: "deviceNode",
+        position: candidate,
+        draggable: true,
+        data: {
+          label: baseLabel,
+          baseLabel,
+          nodeType: type,
+          status: "up",
+        },
+      };
+
+      setNodes((curr) => [...curr, newNode]);
+      setSelectedNodeId(newId);
+      setTopologyDirty(true);
+      showStatus(`Duplicated device as '${baseLabel}'.`, "info");
+    },
+    [edges, nodes, pushHistorySnapshot, setNodes, showStatus]
+  );
+
+  const handleUndo = useCallback(() => {
+    if (historyPast.length === 0) return;
+    const previous = historyPast[historyPast.length - 1];
+    const currentSnap = cloneGraphSnapshot(nodes, edges);
+
+    setHistoryPast((prev) => prev.slice(0, -1));
+    setHistoryFuture((prev) => [currentSnap, ...prev.slice(0, MAX_HISTORY - 1)]);
+
+    setNodes(previous.nodes);
+    setEdges(previous.edges);
+    setTopologyDirty(true);
+    clearRouteSelectionState();
+    setSelectedNodeId("");
+    setContextMenu(null);
+    showStatus(
+      "Undid last topology edit. Save or Calculate Route to sync backend.",
+      "info"
+    );
+  }, [
+    clearRouteSelectionState,
+    edges,
+    historyPast,
+    nodes,
+    setEdges,
+    setNodes,
+    showStatus,
+  ]);
+
+  const handleRedo = useCallback(() => {
+    if (historyFuture.length === 0) return;
+    const nextSnap = historyFuture[0];
+    const currentSnap = cloneGraphSnapshot(nodes, edges);
+
+    setHistoryFuture((prev) => prev.slice(1));
+    setHistoryPast((prev) => [...prev.slice(-(MAX_HISTORY - 1)), currentSnap]);
+
+    setNodes(nextSnap.nodes);
+    setEdges(nextSnap.edges);
+    setTopologyDirty(true);
+    clearRouteSelectionState();
+    setSelectedNodeId("");
+    setContextMenu(null);
+    showStatus("Redid topology edit.", "info");
+  }, [
+    clearRouteSelectionState,
+    edges,
+    historyFuture,
+    nodes,
+    setEdges,
+    setNodes,
+    showStatus,
+  ]);
+
+  // Global keyboard shortcuts (guarded against typing in inputs/selects)
+  useEffect(() => {
+    const onKeyDown = (event) => {
+      const tag = event.target?.tagName?.toLowerCase();
+      if (
+        tag === "input" ||
+        tag === "textarea" ||
+        tag === "select" ||
+        event.target?.isContentEditable
+      ) {
+        return;
+      }
+
+      const mod = event.ctrlKey || event.metaKey;
+      if (mod && event.key.toLowerCase() === "z") {
+        event.preventDefault();
+        if (event.shiftKey) {
+          handleRedo();
+        } else {
+          handleUndo();
+        }
+        return;
+      }
+      if (mod && event.key.toLowerCase() === "y") {
+        event.preventDefault();
+        handleRedo();
+        return;
+      }
+
+      if (event.key === "Escape") {
+        setContextMenu(null);
+        setActiveTool("select");
+        return;
+      }
+
+      if (!mod) {
+        const lower = event.key.toLowerCase();
+        if (lower === "v") setActiveTool("select");
+        if (lower === "c") setActiveTool("connect");
+        if (lower === "x") setActiveTool("delete");
+      }
+    };
+
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [handleRedo, handleUndo]);
+
   const handleNodesChange = useCallback(
     (changes) => {
-      const removedIds = getChangeList(changes)
+      const list = getChangeList(changes);
+      const removedIds = list
         .filter((change) => change.type === "remove")
         .map((change) => change.id);
 
       if (removedIds.length > 0) {
+        pushHistorySnapshot(nodes, edges);
         setTopologyDirty(true);
-        setRouteResult(null);
-        setAvailableRoutes([]);
-        setActivePath(null);
+        clearRouteSelectionState();
         if (removedIds.includes(source)) setSource("");
         if (removedIds.includes(destination)) setDestination("");
         if (removedIds.includes(selectedSwitchId)) setSelectedSwitchId("");
+        if (removedIds.includes(selectedNodeId)) setSelectedNodeId("");
       }
 
       onNodesChange(changes);
     },
-    [destination, onNodesChange, selectedSwitchId, source]
+    [
+      clearRouteSelectionState,
+      destination,
+      edges,
+      nodes,
+      onNodesChange,
+      pushHistorySnapshot,
+      selectedNodeId,
+      selectedSwitchId,
+      source,
+    ]
   );
 
   const handleEdgesChange = useCallback(
     (changes) => {
-      const hasRemoval = getChangeList(changes).some(
-        (change) => change.type === "remove"
-      );
+      const list = getChangeList(changes);
+      const hasRemoval = list.some((change) => change.type === "remove");
 
       if (hasRemoval) {
+        pushHistorySnapshot(nodes, edges);
         setTopologyDirty(true);
-        setRouteResult(null);
-        setAvailableRoutes([]);
-        setActivePath(null);
+        clearRouteSelectionState();
       }
 
       onEdgesChange(changes);
     },
-    [onEdgesChange]
+    [clearRouteSelectionState, edges, nodes, onEdgesChange, pushHistorySnapshot]
   );
 
-  // Calculate shortest route (preserves active failure states when topology is unchanged)
   const calculateRoute = async () => {
     if (!source || !destination) {
-      alert("Please select both source and destination nodes!");
+      alert("Please select both source and destination devices!");
       return;
     }
 
@@ -518,7 +767,6 @@ function App() {
       );
     } catch (error) {
       console.error("Routing error:", error);
-
       setActivePath(null);
       const updatedMetrics = await refreshMetrics();
       const { failedLinks, failedSwitches } =
@@ -528,16 +776,14 @@ function App() {
       const message =
         error.response?.data?.error ||
         "Unable to calculate route. Check backend connection.";
-
       setRouteResult({ error: message });
       showStatus(message, "error");
     }
   };
 
-  // Calculate multiple alternative routes
   const calculateMultipleRoutes = async () => {
     if (!source || !destination) {
-      alert("Please select both source and destination nodes!");
+      alert("Please select both source and destination devices!");
       return;
     }
 
@@ -549,7 +795,6 @@ function App() {
     try {
       await ensureTopologySynced();
       const response = await calculateAlternativeRoutes(source, destination);
-
       setAvailableRoutes(response.data.routes);
       showStatus(
         `Found ${response.data.routes.length} available route(s).`,
@@ -557,9 +802,7 @@ function App() {
       );
     } catch (error) {
       console.error("Alternative routing error:", error);
-
       setAvailableRoutes([]);
-
       const message =
         error.response?.data?.error ||
         "Unable to calculate alternative routes.";
@@ -568,20 +811,29 @@ function App() {
     }
   };
 
-  // Connect nodes with custom link weight
   const onConnect = useCallback(
     (connection) => {
-      const input = prompt("Enter link cost (positive number):", "1");
+      if (connection.source === connection.target) return;
+      const alreadyExists = edges.some(
+        (e) =>
+          (e.source === connection.source && e.target === connection.target) ||
+          (e.source === connection.target && e.target === connection.source)
+      );
+      if (alreadyExists) {
+        showStatus("A link already exists between these two devices.", "warning");
+        return;
+      }
 
+      const input = prompt("Enter link cost (positive number):", "1");
       if (input === null) return;
 
       const weight = Number(input);
-
       if (!Number.isFinite(weight) || weight <= 0) {
         alert("Please enter a valid positive number!");
         return;
       }
 
+      pushHistorySnapshot(nodes, edges);
       setEdges((eds) =>
         addEdge(
           {
@@ -601,96 +853,107 @@ function App() {
         )
       );
       setTopologyDirty(true);
-      setRouteResult(null);
-      setAvailableRoutes([]);
-      setActivePath(null);
+      clearRouteSelectionState();
     },
-    [setEdges]
+    [clearRouteSelectionState, edges, nodes, pushHistorySnapshot, setEdges, showStatus]
   );
 
-  // Edit an existing link's cost
   const editLinkWeight = (edgeId) => {
     const edge = edges.find((item) => item.id === edgeId);
-
     if (!edge) return;
 
     const input = prompt(
       "Enter new link cost:",
       String(edge.data?.weight || 1)
     );
-
     if (input === null) return;
 
     const weight = Number(input);
-
     if (!Number.isFinite(weight) || weight <= 0) {
       alert("Please enter a valid positive number!");
       return;
     }
 
+    pushHistorySnapshot(nodes, edges);
     setEdges((currentEdges) =>
       currentEdges.map((item) =>
         item.id === edgeId
-          ? {
-              ...item,
-              data: { ...item.data, weight },
-            }
+          ? { ...item, data: { ...item.data, weight } }
           : item
       )
     );
     setTopologyDirty(true);
-    setRouteResult(null);
-    setAvailableRoutes([]);
-    setActivePath(null);
-    showStatus("Link cost updated. Click Save Topology or Calculate Route to sync.", "info");
+    clearRouteSelectionState();
+    showStatus("Link cost updated. Save or Calculate Route to sync.", "info");
   };
 
-  // Add network nodes with collision-aware placement
-  const addNetworkNode = (type) => {
-    if (nodes.length >= 40) {
-      alert("Maximum limit of 40 network nodes reached!");
-      return;
-    }
-
-    const labels = {
-      host: "Host",
-      server: "Server",
-      switch: "Switch",
-      router: "Router",
-      firewall: "Firewall",
-    };
-
-    const count = nodeCounters[type]++;
-    const id = `${type}-${count}`;
-    const baseLabel = `${labels[type]} ${count}`;
-
-    setNodes((currentNodes) => {
-      if (currentNodes.length >= 40) {
-        return currentNodes;
+  const addNetworkNode = useCallback(
+    (type, customPosition = null) => {
+      if (nodes.length >= 40) {
+        alert("Maximum limit of 40 network nodes reached!");
+        return;
       }
 
-      const position = findNextAvailablePosition(currentNodes);
+      const count = nodeCounters[type]++;
+      const id = `${type}-${count}`;
+      const baseLabel = `${DEVICE_LABELS[type] || "Device"} ${count}`;
 
-      const newNode = {
-        id,
-        type: "deviceNode",
-        position,
-        draggable: true,
-        data: {
-          label: baseLabel,
-          baseLabel,
-          nodeType: type,
-          status: "up",
-        },
-      };
+      pushHistorySnapshot(nodes, edges);
 
-      return [...currentNodes, newNode];
-    });
-    setSelectedNodeId(id);
-    setTopologyDirty(true);
+      setNodes((currentNodes) => {
+        if (currentNodes.length >= 40) return currentNodes;
+        const position = customPosition || findNextAvailablePosition(currentNodes);
+        const newNode = {
+          id,
+          type: "deviceNode",
+          position,
+          draggable: true,
+          data: {
+            label: baseLabel,
+            baseLabel,
+            nodeType: type,
+            status: "up",
+          },
+        };
+        return [...currentNodes, newNode];
+      });
+      setSelectedNodeId(id);
+      setTopologyDirty(true);
+    },
+    [edges, nodes, pushHistorySnapshot, setNodes]
+  );
+
+  const handleCanvasDragOver = useCallback((event) => {
+    event.preventDefault();
+    event.dataTransfer.dropEffect = "move";
+  }, []);
+
+  const handleCanvasDrop = useCallback(
+    (event) => {
+      event.preventDefault();
+      const deviceType = event.dataTransfer.getData("application/sdn-device-type");
+      if (!deviceType || !DEVICE_LABELS[deviceType]) return;
+
+      const position = screenToFlowPosition({
+        x: event.clientX,
+        y: event.clientY,
+      });
+      addNetworkNode(deviceType, {
+        x: Math.round(position.x - 45),
+        y: Math.round(position.y - 45),
+      });
+    },
+    [addNetworkNode, screenToFlowPosition]
+  );
+
+  const handleAutoArrange = () => {
+    if (nodes.length === 0) return;
+    pushHistorySnapshot(nodes, edges);
+    setNodes((curr) => autoArrangeNodes(curr, edges));
+    setTimeout(() => fitView({ padding: 0.32, duration: 250 }), 40);
+    showStatus("Topology auto-arranged cleanly without changing links or weights.", "info");
   };
 
-  // Save topology
   const saveTopology = async () => {
     const hasFailures =
       (metrics?.topology_summary?.failed_link_count ?? 0) > 0 ||
@@ -698,7 +961,7 @@ function App() {
 
     if (hasFailures) {
       const confirmed = window.confirm(
-        "Saving replaces the backend topology and resets all simulated link/switch failures and event history. Continue?"
+        "Saving replaces the backend topology and resets simulated failures and event history. Continue?"
       );
       if (!confirmed) return;
     }
@@ -718,10 +981,15 @@ function App() {
     }
   };
 
-  // Clear topology
   const clearTopology = async () => {
-    setIsClearing(true);
+    if (nodes.length > 0 || edges.length > 0) {
+      const confirmed = window.confirm(
+        "Clear all devices and connections from the workspace?"
+      );
+      if (!confirmed) return;
+    }
 
+    setIsClearing(true);
     try {
       await apiClearTopology();
     } catch (error) {
@@ -738,16 +1006,15 @@ function App() {
 
     setNodes([]);
     setEdges([]);
-
+    setHistoryPast([]);
+    setHistoryFuture([]);
     setSource("");
     setDestination("");
     setSelectedLinkKey("");
     setSelectedSwitchId("");
     setSelectedNodeId("");
-
-    setRouteResult(null);
-    setAvailableRoutes([]);
-    setActivePath(null);
+    setContextMenu(null);
+    clearRouteSelectionState();
     setInstalledLiveRoute(null);
     setLivePingResult(null);
     setTopologyDirty(false);
@@ -769,18 +1036,14 @@ function App() {
       getFailureSetsFromMetrics(updatedMetrics);
 
     let nextPath = activePath;
-
     if (data.route_lost) {
       nextPath = null;
       setActivePath(null);
       setRouteResult({
-        error: "Route lost: no alternative path exists between the selected nodes.",
+        error: "Route lost: no alternative path exists between selected devices.",
       });
       setAvailableRoutes([]);
-      showStatus(
-        `${data.message}. No alternative route exists (route unreachable).`,
-        "error"
-      );
+      showStatus(`${data.message}. Route unreachable.`, "error");
     } else if (data.rerouted && data.active_route?.path) {
       nextPath = data.active_route.path;
       setActivePath(nextPath);
@@ -792,7 +1055,7 @@ function App() {
         hops: data.active_route.hops,
       });
       showStatus(
-        `Automatically rerouted! New path cost: ${data.active_route.total_cost}, hops: ${data.active_route.hops}.`,
+        `Auto-rerouted! New cost: ${data.active_route.total_cost}, hops: ${data.active_route.hops}.`,
         "warning"
       );
     } else {
@@ -806,7 +1069,6 @@ function App() {
     const edge = edges.find(
       (item) => makeEdgeKey(item.source, item.target) === selectedLinkKey
     );
-
     if (!edge) {
       showStatus("Please select a link to fail or restore.", "error");
       return;
@@ -819,13 +1081,11 @@ function App() {
         action === "fail"
           ? await apiFailLink(edge.source, edge.target)
           : await apiRestoreLink(edge.source, edge.target);
-
       await applySimulationResponse(
         response.data,
         `Link ${action === "fail" ? "failed" : "restored"}.`
       );
     } catch (error) {
-      console.error(`Link ${action} error:`, error);
       showStatus(
         error.response?.data?.error || `Failed to ${action} link.`,
         "error"
@@ -848,13 +1108,11 @@ function App() {
         action === "fail"
           ? await apiFailSwitch(selectedSwitchId)
           : await apiRestoreSwitch(selectedSwitchId);
-
       await applySimulationResponse(
         response.data,
         `Switch ${action === "fail" ? "failed" : "restored"}.`
       );
     } catch (error) {
-      console.error(`Switch ${action} error:`, error);
       showStatus(
         error.response?.data?.error || `Failed to ${action} switch.`,
         "error"
@@ -873,6 +1131,7 @@ function App() {
       await ensureTopologySynced();
       const response = await apiStartLiveNetwork();
       setLiveStatus(response.data);
+      await refreshAnalytics();
       showStatus("Live Mininet network started and connected to OS-Ken.", "success");
     } catch (error) {
       const message =
@@ -892,7 +1151,8 @@ function App() {
       setLiveStatus(response.data);
       setInstalledLiveRoute(null);
       setLivePingResult(null);
-      showStatus("Live Mininet network stopped (OS-Ken controller remains running).", "info");
+      await refreshAnalytics();
+      showStatus("Live Mininet stopped (OS-Ken remains running).", "info");
     } catch (error) {
       const message =
         error.response?.data?.error || "Failed to stop live Mininet network.";
@@ -909,20 +1169,15 @@ function App() {
     setLivePingResult(null);
     try {
       const response = await apiVerifyLiveNetwork();
-      const latestStatus = await refreshLiveStatus();
-      if (!latestStatus) {
-        setLiveStatus((prev) =>
-          prev ? { ...prev, last_verify: response.data } : prev
-        );
-      }
+      await refreshLiveStatus();
       showStatus(
         response.data.message,
         response.data.passed ? "success" : "error"
       );
     } catch (error) {
-      const message =
-        error.response?.data?.error || "Live Mininet ping verification failed.";
-      setLiveError(message);
+      setLiveError(
+        error.response?.data?.error || "Live Mininet ping verification failed."
+      );
     } finally {
       setIsLiveBusy(false);
     }
@@ -931,7 +1186,7 @@ function App() {
   const handleInstallLiveRoute = async (pathOverride = null) => {
     const targetPath = Array.isArray(pathOverride) ? pathOverride : activePath;
     if (!targetPath || targetPath.length < 3) {
-      setLiveError("Calculate or select a route first before applying to live Mininet.");
+      setLiveError("Calculate or select a route first.");
       return;
     }
 
@@ -950,10 +1205,10 @@ function App() {
       await Promise.all([refreshMetrics(), refreshLiveStatus()]);
       showStatus(response.data.message, "success");
     } catch (error) {
-      const message =
+      setLiveError(
         error.response?.data?.error ||
-        "Failed to install OpenFlow 1.3 route on OS-Ken.";
-      setLiveError(message);
+          "Failed to install OpenFlow 1.3 route on OS-Ken."
+      );
     } finally {
       setIsLiveBusy(false);
     }
@@ -961,7 +1216,7 @@ function App() {
 
   const handlePingLivePair = async () => {
     if (!source || !destination || source === destination) {
-      setLiveError("Select two different hosts as Source and Destination.");
+      setLiveError("Select two different host/server devices.");
       return;
     }
 
@@ -976,9 +1231,9 @@ function App() {
         response.data.passed ? "success" : "error"
       );
     } catch (error) {
-      const message =
-        error.response?.data?.error || "Real Mininet host-to-host ping failed.";
-      setLiveError(message);
+      setLiveError(
+        error.response?.data?.error || "Real Mininet host-to-host ping failed."
+      );
     } finally {
       setIsLiveBusy(false);
     }
@@ -986,7 +1241,7 @@ function App() {
 
   const handleMeasureThroughput = async () => {
     if (!source || !destination || source === destination) {
-      setAnalyticsError("Select two different hosts as Source and Destination.");
+      setAnalyticsError("Select two different host/server devices.");
       return;
     }
 
@@ -998,7 +1253,7 @@ function App() {
       showStatus(response.data.message, "success");
     } catch (error) {
       setAnalyticsError(
-        error.response?.data?.error || "Real iperf3 throughput measurement failed."
+        error.response?.data?.error || "Real iperf3 throughput test failed."
       );
     } finally {
       setIsLiveBusy(false);
@@ -1132,454 +1387,239 @@ function App() {
     }
   };
 
-  const switchNodes = nodes.filter((node) => getNodeType(node) === "switch");
+  const handleNavigateView = (view) => {
+    setActiveView(view);
+    if (view === "analytics") {
+      setBottomExpanded(true);
+      setActiveBottomTab("analytics");
+      refreshAnalytics();
+    }
+  };
+
+  const handleNodeClick = (_, node) => {
+    setContextMenu(null);
+    if (activeTool === "delete") {
+      deleteDeviceById(node.id);
+      return;
+    }
+    setSelectedNodeId(node.id);
+  };
+
+  const handleEdgeClick = (_, edge) => {
+    setContextMenu(null);
+    if (activeTool === "delete") {
+      deleteEdgeById(edge.id);
+    }
+  };
+
+  const handleNodeContextMenu = (event, node) => {
+    event.preventDefault();
+    setSelectedNodeId(node.id);
+    setContextMenu({
+      nodeId: node.id,
+      label: getNodeBaseLabel(node),
+      x: Math.min(event.clientX, window.innerWidth - 190),
+      y: Math.min(event.clientY, window.innerHeight - 180),
+    });
+  };
+
   const selectedNode = nodes.find((node) => node.id === selectedNodeId) || null;
-  const selectedLiveHost = selectedNode
-    ? (liveStatus?.hosts || []).find((h) => h.id === selectedNode.id)
-    : null;
-  const selectedLiveSwitch = selectedNode
-    ? (liveStatus?.switches || []).find((s) => s.id === selectedNode.id)
-    : null;
   const isBusy = isClearing || isSimulating;
 
   return (
-    <div className="app-container">
-      <header className="topbar">
-        <div>
-          <h1>SDN Routing Simulator</h1>
-          <p>
-            Interactive Topology Designer, OpenFlow 1.3 Controller &amp; Live
-            Mininet Analytics
-          </p>
-        </div>
+    <div className="soc-app">
+      <TopNavBar
+        topologyName={topologyName}
+        onChangeTopologyName={setTopologyName}
+        topologyDirty={topologyDirty}
+        activeView={activeView}
+        onNavigateView={handleNavigateView}
+        liveStatus={liveStatus}
+        onOpenSettings={() => setSettingsOpen(true)}
+      />
 
-        <div className="topbar-badges">
-          {topologyDirty && (
-            <span className="unsaved-badge">Unsaved Changes</span>
-          )}
-          <div className="status">
-            <span className="status-dot"></span>
-            Graph Simulation Ready
-          </div>
-          <div
-            className={`status ${
-              liveStatus?.running ? "status-live-on" : "status-live-off"
-            }`}
-          >
-            <span className="status-dot"></span>
-            {liveStatus?.running
-              ? `Live Mininet (${liveStatus.connected_switches?.length || 0} SW)`
-              : liveStatus?.available
-              ? "Live Bridge Idle"
-              : "Live Bridge Offline"}
-          </div>
-        </div>
-      </header>
+      <div className="soc-main-shell">
+        <LeftPalette
+          collapsed={leftCollapsed}
+          onToggleCollapse={() => setLeftCollapsed((p) => !p)}
+          onAddNode={(type) => addNetworkNode(type)}
+          nodeCount={nodes.length}
+          edgeCount={edges.length}
+          isBusy={isBusy}
+          selectedNode={selectedNode}
+          edges={edges}
+          liveStatus={liveStatus}
+          getNodeType={getNodeType}
+          getNodeBaseLabel={getNodeBaseLabel}
+          getNodeLabel={getNodeLabel}
+          onRenameNode={renameDeviceById}
+          onDuplicateNode={duplicateDeviceById}
+          onDeleteNode={deleteDeviceById}
+        />
 
-      <div className="workspace">
-        <aside className="sidebar">
-          <h2>Network Devices</h2>
-
-          <p className="sidebar-description">
-            Add devices to your topology (max 40)
-          </p>
-
-          <button
-            className="device-palette-btn"
-            disabled={isBusy}
-            onClick={() => addNetworkNode("host")}
-          >
-            <Monitor size={16} />
-            <span>+ Add Host / PC</span>
-          </button>
-
-          <button
-            className="device-palette-btn"
-            disabled={isBusy}
-            onClick={() => addNetworkNode("server")}
-          >
-            <Server size={16} />
-            <span>+ Add Server</span>
-          </button>
-
-          <button
-            className="device-palette-btn"
-            disabled={isBusy}
-            onClick={() => addNetworkNode("switch")}
-          >
-            <Network size={16} />
-            <span>+ Add Switch</span>
-          </button>
-
-          <button
-            className="device-palette-btn"
-            disabled={isBusy}
-            onClick={() => addNetworkNode("router")}
-            title="Supported in Graph Simulation mode (not live Mininet)"
-          >
-            <Router size={16} />
-            <span>+ Add Router</span>
-          </button>
-
-          <button
-            className="device-palette-btn"
-            disabled={isBusy}
-            onClick={() => addNetworkNode("firewall")}
-            title="Supported in Graph Simulation mode (not live Mininet)"
-          >
-            <Shield size={16} />
-            <span>+ Add Firewall</span>
-          </button>
-
-          <p className="sidebar-hint">
-            Hosts, Servers &amp; Switches deploy to live Mininet. Routers &amp;
-            Firewalls run in Graph Simulation only.
-          </p>
-
-          <div className="divider"></div>
-
-          <h3>Topology Summary</h3>
-
-          <div className="info-card">
-            <span>Devices</span>
-            <strong>{nodes.length} / 40</strong>
-          </div>
-
-          <div className="info-card">
-            <span>Connections</span>
-            <strong>{edges.length}</strong>
-          </div>
-
-          <button disabled={isBusy} onClick={saveTopology}>
-            Save Topology
-          </button>
-
-          <button
-            className="clear-button"
-            disabled={isBusy}
-            onClick={clearTopology}
-          >
-            Clear Topology
-          </button>
-
-          {selectedNode && (
-            <>
-              <div className="divider"></div>
-              <div className="device-inspector">
-                <h3>Selected Device</h3>
-                <div className="inspector-row">
-                  <span>Label</span>
-                  <strong>{getNodeBaseLabel(selectedNode)}</strong>
-                </div>
-                <div className="inspector-row">
-                  <span>ID / Type</span>
-                  <code>
-                    {selectedNode.id} ({getNodeType(selectedNode)})
-                  </code>
-                </div>
-                <div className="inspector-row">
-                  <span>Status</span>
-                  <strong
-                    className={
-                      selectedNode.data?.status === "down"
-                        ? "value-danger"
-                        : "status-active"
-                    }
-                  >
-                    {(selectedNode.data?.status || "up").toUpperCase()}
-                  </strong>
-                </div>
-                {selectedLiveHost && (
-                  <>
-                    <div className="inspector-row">
-                      <span>Live IP</span>
-                      <code>{selectedLiveHost.ip}</code>
-                    </div>
-                    <div className="inspector-row">
-                      <span>Attachment</span>
-                      <code>
-                        {selectedLiveHost.switch_mn_name
-                          ? `${selectedLiveHost.switch_mn_name}:p${selectedLiveHost.switch_port}`
-                          : "unlinked"}
-                      </code>
-                    </div>
-                  </>
-                )}
-                {selectedLiveSwitch && (
-                  <div className="inspector-row">
-                    <span>OVS DPID</span>
-                    <code>
-                      {selectedLiveSwitch.mn_name} ({selectedLiveSwitch.dpid.slice(-4)})
-                    </code>
-                  </div>
-                )}
-              </div>
-            </>
-          )}
-        </aside>
-
-        <main className="canvas-section">
-          <div className="routing-panel">
-            <h3>Shortest Path Routing</h3>
-
-            <div className="routing-controls">
-              <div className="routing-field">
-                <label htmlFor="route-source">Source Node</label>
-                <select
-                  id="route-source"
-                  value={source}
-                  onChange={(e) => {
-                    setSource(e.target.value);
-                    setRouteResult(null);
-                    setAvailableRoutes([]);
-                  }}
-                >
-                  <option value="">Select Source</option>
-
-                  {nodes.map((node) => (
-                    <option key={node.id} value={node.id}>
-                      {getNodeBaseLabel(node)}
-                      {node.data?.status === "down" ? " (DOWN)" : ""}
-                    </option>
-                  ))}
-                </select>
-              </div>
-
-              <div className="routing-field">
-                <label htmlFor="route-destination">Destination Node</label>
-                <select
-                  id="route-destination"
-                  value={destination}
-                  onChange={(e) => {
-                    setDestination(e.target.value);
-                    setRouteResult(null);
-                    setAvailableRoutes([]);
-                  }}
-                >
-                  <option value="">Select Destination</option>
-
-                  {nodes.map((node) => (
-                    <option key={node.id} value={node.id}>
-                      {getNodeBaseLabel(node)}
-                      {node.data?.status === "down" ? " (DOWN)" : ""}
-                    </option>
-                  ))}
-                </select>
-              </div>
-
-              <div className="routing-actions">
-                <button disabled={isBusy} onClick={calculateRoute}>
-                  Calculate Shortest Route
-                </button>
-
-                <button disabled={isBusy} onClick={calculateMultipleRoutes}>
-                  Find Alternative Routes
-                </button>
-
-                <button
-                  type="button"
-                  className="secondary-button"
-                  onClick={() => setPacketAnimationEnabled((prev) => !prev)}
-                >
-                  {packetAnimationEnabled
-                    ? "Pause Packet Animation"
-                    : "Start Packet Animation"}
-                </button>
-              </div>
-            </div>
-
-            <p className="animation-note">
-              Packet animation is a visual simulation along the computed route,
-              not actual network packet transmission.
-            </p>
-
-            {statusMessage && (
-              <div className={`status-banner banner-${statusMessage.tone}`}>
-                {statusMessage.text}
-              </div>
-            )}
-
-            {/* Shortest route result */}
-            {routeResult && (
-              <div
-                className={`route-result ${
-                  routeResult.error ? "route-result-error" : ""
-                }`}
+        <div className="soc-center-column">
+          {statusMessage && (
+            <div className={`soc-toast toast-${statusMessage.tone}`}>
+              <span>{statusMessage.text}</span>
+              <button
+                type="button"
+                className="toast-close"
+                onClick={() => setStatusMessage(null)}
+                aria-label="Dismiss notification"
               >
-                {routeResult.error ? (
-                  <p>{routeResult.error}</p>
-                ) : (
-                  <>
-                    <h4>Shortest Route</h4>
-
-                    <p>
-                      <strong>Path:</strong>{" "}
-                      {routeResult.path
-                        .map((id) => getNodeLabel(id))
-                        .join(" → ")}
-                    </p>
-
-                    <p>
-                      <strong>Total Cost:</strong> {routeResult.total_cost}
-                    </p>
-
-                    <p>
-                      <strong>Hops:</strong> {routeResult.hops}
-                    </p>
-
-                    {liveStatus?.running && (
-                      <button
-                        type="button"
-                        disabled={isLiveBusy}
-                        onClick={() => handleInstallLiveRoute(routeResult.path)}
-                      >
-                        Apply Route to Live Mininet
-                      </button>
-                    )}
-                  </>
-                )}
-              </div>
-            )}
-
-            {/* Alternative routes result */}
-            {availableRoutes.length > 0 && (
-              <div className="route-result">
-                <h4>Available Alternative Routes</h4>
-
-                {availableRoutes.map((route, index) => (
-                  <div key={index}>
-                    <p>
-                      <strong>Route {index + 1}:</strong>{" "}
-                      {route.path.map((id) => getNodeLabel(id)).join(" → ")}
-                    </p>
-
-                    <p>
-                      <strong>Total Cost:</strong> {route.total_cost}
-                    </p>
-
-                    <p>
-                      <strong>Hops:</strong> {route.hops}
-                    </p>
-                    <button onClick={() => highlightRoute(route.path)}>
-                      Highlight This Route
-                    </button>
-                    {liveStatus?.running && (
-                      <button
-                        type="button"
-                        style={{ marginLeft: "8px" }}
-                        disabled={isLiveBusy}
-                        onClick={() => handleInstallLiveRoute(route.path)}
-                      >
-                        Apply to Live Mininet
-                      </button>
-                    )}
-
-                    <hr />
-                  </div>
-                ))}
-              </div>
-            )}
-          </div>
-
-          <div className="simulation-panel">
-            <h3>Failure &amp; Recovery Simulation</h3>
-
-            <div className="simulation-controls">
-              <div className="control-group">
-                <label>Link</label>
-                <select
-                  value={selectedLinkKey}
-                  onChange={(e) => setSelectedLinkKey(e.target.value)}
-                >
-                  <option value="">Select Link</option>
-                  {edges.map((edge) => {
-                    const key = makeEdgeKey(edge.source, edge.target);
-                    const statusLabel =
-                      edge.data?.status === "down" ? "DOWN" : "UP";
-                    return (
-                      <option key={key} value={key}>
-                        {getNodeLabel(edge.source)} ↔ {getNodeLabel(edge.target)}{" "}
-                        (Cost: {edge.data?.weight ?? 1}) [{statusLabel}]
-                      </option>
-                    );
-                  })}
-                </select>
-                <button
-                  type="button"
-                  className="danger-button"
-                  disabled={isBusy || !selectedLinkKey}
-                  onClick={() => handleLinkAction("fail")}
-                >
-                  Fail Link
-                </button>
-                <button
-                  type="button"
-                  className="restore-button"
-                  disabled={isBusy || !selectedLinkKey}
-                  onClick={() => handleLinkAction("restore")}
-                >
-                  Restore Link
-                </button>
-              </div>
-
-              <div className="control-group">
-                <label>Switch</label>
-                <select
-                  value={selectedSwitchId}
-                  onChange={(e) => setSelectedSwitchId(e.target.value)}
-                >
-                  <option value="">Select Switch</option>
-                  {switchNodes.map((node) => {
-                    const statusLabel =
-                      node.data?.status === "down" ? "DOWN" : "UP";
-                    return (
-                      <option key={node.id} value={node.id}>
-                        {getNodeBaseLabel(node)} [{statusLabel}]
-                      </option>
-                    );
-                  })}
-                </select>
-                <button
-                  type="button"
-                  className="danger-button"
-                  disabled={isBusy || !selectedSwitchId}
-                  onClick={() => handleSwitchAction("fail")}
-                >
-                  Fail Switch
-                </button>
-                <button
-                  type="button"
-                  className="restore-button"
-                  disabled={isBusy || !selectedSwitchId}
-                  onClick={() => handleSwitchAction("restore")}
-                >
-                  Restore Switch
-                </button>
-              </div>
+                <X size={14} />
+              </button>
             </div>
-          </div>
-
-          <div className="canvas-header">
-            <div>
-              <h2>Network Canvas</h2>
-              <p>
-                Add devices, connect them by dragging between handles, and
-                double-click any link to edit its cost.
-              </p>
-            </div>
-          </div>
+          )}
 
           <div
-            className="flow-container"
+            ref={canvasWrapperRef}
+            className={`soc-canvas-wrap tool-cursor-${activeTool}`}
             style={{ pointerEvents: isClearing ? "none" : "auto" }}
+            onDragOver={handleCanvasDragOver}
+            onDrop={handleCanvasDrop}
           >
+            {/* Floating Canvas Toolbar */}
+            <div className="canvas-floating-toolbar" role="toolbar" aria-label="Canvas controls">
+              <button
+                type="button"
+                className={`ft-btn ${activeTool === "select" ? "ft-btn-active" : ""}`}
+                onClick={() => setActiveTool("select")}
+                title="Select & Move (V)"
+              >
+                <MousePointer size={15} />
+              </button>
+              <button
+                type="button"
+                className={`ft-btn ${activeTool === "connect" ? "ft-btn-active" : ""}`}
+                onClick={() => setActiveTool("connect")}
+                title="Connect Mode (C)"
+              >
+                <GitCommitHorizontal size={15} />
+              </button>
+              <button
+                type="button"
+                className={`ft-btn ft-btn-danger ${
+                  activeTool === "delete" ? "ft-btn-delete-active" : ""
+                }`}
+                onClick={() => setActiveTool("delete")}
+                title="Delete Mode (X)"
+              >
+                <Trash2 size={15} />
+              </button>
+
+              <span className="ft-sep" />
+
+              <button
+                type="button"
+                className="ft-btn"
+                disabled={historyPast.length === 0 || isBusy}
+                onClick={handleUndo}
+                title="Undo (Ctrl+Z)"
+              >
+                <Undo2 size={15} />
+              </button>
+              <button
+                type="button"
+                className="ft-btn"
+                disabled={historyFuture.length === 0 || isBusy}
+                onClick={handleRedo}
+                title="Redo (Ctrl+Y)"
+              >
+                <Redo2 size={15} />
+              </button>
+
+              <span className="ft-sep" />
+
+              <button
+                type="button"
+                className="ft-btn"
+                onClick={() => zoomIn({ duration: 150 })}
+                title="Zoom In"
+              >
+                <ZoomIn size={15} />
+              </button>
+              <button
+                type="button"
+                className="ft-btn"
+                onClick={() => zoomOut({ duration: 150 })}
+                title="Zoom Out"
+              >
+                <ZoomOut size={15} />
+              </button>
+              <button
+                type="button"
+                className="ft-btn"
+                onClick={() => fitView({ padding: 0.32, duration: 200 })}
+                title="Fit to Screen"
+              >
+                <Maximize2 size={15} />
+              </button>
+              <button
+                type="button"
+                className="ft-btn"
+                disabled={nodes.length === 0}
+                onClick={handleAutoArrange}
+                title="Auto Arrange Topology"
+              >
+                <LayoutGrid size={15} />
+                <span className="ft-label">Arrange</span>
+              </button>
+
+              <span className="ft-sep" />
+
+              <button
+                type="button"
+                className="ft-btn ft-btn-primary"
+                disabled={isBusy}
+                onClick={saveTopology}
+                title="Save Topology to Backend"
+              >
+                <Save size={14} />
+                <span className="ft-label">Save</span>
+              </button>
+              <button
+                type="button"
+                className="ft-btn ft-btn-danger"
+                disabled={isBusy || (nodes.length === 0 && edges.length === 0)}
+                onClick={clearTopology}
+                title="Clear Topology"
+              >
+                <Trash2 size={14} />
+                <span className="ft-label">Clear</span>
+              </button>
+            </div>
+
+            {nodes.length === 0 && (
+              <div className="canvas-empty-guide">
+                <h3>Design Your SDN Topology</h3>
+                <p>
+                  Drag or click devices from the left palette to place them on
+                  the canvas, drag between port handles to create weighted links,
+                  and calculate Dijkstra routes or deploy live to Mininet +
+                  OS-Ken.
+                </p>
+                <div className="empty-guide-hints">
+                  <span>Click / Drag: Add Devices</span>
+                  <span>Double-click Link: Edit Weight</span>
+                  <span>Right-click Node: Context Menu</span>
+                  <span>Del / Backspace: Remove Selected</span>
+                </div>
+              </div>
+            )}
+
             <ReactFlow
               nodes={nodes}
               edges={edges}
               nodeTypes={NODE_TYPES}
               edgeTypes={EDGE_TYPES}
-              onNodeClick={(_, node) => setSelectedNodeId(node.id)}
-              onPaneClick={() => setSelectedNodeId("")}
+              onNodeClick={handleNodeClick}
+              onEdgeClick={handleEdgeClick}
+              onNodeContextMenu={handleNodeContextMenu}
+              onPaneClick={() => {
+                setSelectedNodeId("");
+                setContextMenu(null);
+              }}
               onEdgeDoubleClick={(_, edge) => editLinkWeight(edge.id)}
               defaultEdgeOptions={{
                 type: "packetEdge",
@@ -1587,33 +1627,104 @@ function App() {
               onNodesChange={handleNodesChange}
               onEdgesChange={handleEdgesChange}
               onConnect={onConnect}
-              nodesDraggable={true}
-              nodesConnectable={true}
+              nodesDraggable={activeTool === "select"}
+              nodesConnectable={activeTool !== "delete"}
               elementsSelectable={true}
               selectionOnDrag={false}
-              deleteKeyCode="Backspace"
+              deleteKeyCode={["Backspace", "Delete"]}
               fitView
-              fitViewOptions={{ padding: 0.2 }}
+              fitViewOptions={{ padding: 0.32 }}
             >
-              <Background color="#334155" gap={22} />
-              <Controls />
-              <MiniMap />
+              <Background
+                variant="dots"
+                color="#26324d"
+                gap={22}
+                size={1.4}
+              />
+              <MiniMap
+                nodeColor="#3b82f6"
+                maskColor="rgba(8, 12, 22, 0.75)"
+              />
             </ReactFlow>
-          </div>
 
-          <div className="dashboard-tabs" role="tablist" aria-label="Dashboard Sections">
+            <NodeContextMenu
+              menu={contextMenu}
+              onViewDetails={(id) => {
+                setSelectedNodeId(id);
+                setRightCollapsed(false);
+              }}
+              onRename={renameDeviceById}
+              onDuplicate={duplicateDeviceById}
+              onDelete={deleteDeviceById}
+              onClose={() => setContextMenu(null)}
+            />
+          </div>
+        </div>
+
+        <RightInspector
+          collapsed={rightCollapsed}
+          onToggleCollapse={() => setRightCollapsed((p) => !p)}
+          nodes={nodes}
+          edges={edges}
+          getNodeType={getNodeType}
+          getNodeBaseLabel={getNodeBaseLabel}
+          getNodeLabel={getNodeLabel}
+          source={source}
+          destination={destination}
+          onChangeSource={(val) => {
+            setSource(val);
+            clearRouteSelectionState();
+          }}
+          onChangeDestination={(val) => {
+            setDestination(val);
+            clearRouteSelectionState();
+          }}
+          onCalculateRoute={calculateRoute}
+          onCalculateAlternatives={calculateMultipleRoutes}
+          packetAnimationEnabled={packetAnimationEnabled}
+          onTogglePacketAnimation={() => setPacketAnimationEnabled((p) => !p)}
+          routeResult={routeResult}
+          availableRoutes={availableRoutes}
+          onHighlightRoute={highlightRoute}
+          onInstallLiveRoute={handleInstallLiveRoute}
+          isLiveRunning={Boolean(liveStatus?.running)}
+          isBusy={isBusy}
+          isLiveBusy={isLiveBusy}
+          selectedLinkKey={selectedLinkKey}
+          onChangeSelectedLinkKey={setSelectedLinkKey}
+          selectedSwitchId={selectedSwitchId}
+          onChangeSelectedSwitchId={setSelectedSwitchId}
+          onFailGraphLink={() => handleLinkAction("fail")}
+          onRestoreGraphLink={() => handleLinkAction("restore")}
+          onFailGraphSwitch={() => handleSwitchAction("fail")}
+          onRestoreGraphSwitch={() => handleSwitchAction("restore")}
+        />
+      </div>
+
+      {/* Collapsible Bottom Monitoring Drawer */}
+      <section
+        className={`soc-bottom-drawer ${
+          bottomExpanded ? "drawer-expanded" : "drawer-collapsed"
+        }`}
+        aria-label="Network Monitoring and Analytics Drawer"
+      >
+        <div className="drawer-bar">
+          <div className="drawer-tabs" role="tablist" aria-label="Monitoring Tabs">
             <button
               type="button"
               role="tab"
               aria-selected={activeBottomTab === "live"}
-              className={`dashboard-tab ${
-                activeBottomTab === "live" ? "dashboard-tab-active" : ""
+              className={`drawer-tab ${
+                activeBottomTab === "live" ? "drawer-tab-active" : ""
               }`}
-              onClick={() => setActiveBottomTab("live")}
+              onClick={() => {
+                setActiveBottomTab("live");
+                setBottomExpanded(true);
+              }}
             >
-              Live Mininet &amp; OS-Ken
+              <span>LIVE MININET &amp; OS-KEN</span>
               <span className="tab-pill">
-                {liveStatus?.running ? "LIVE" : "IDLE"}
+                {liveStatus?.running ? "RUNNING" : "IDLE"}
               </span>
             </button>
 
@@ -1621,12 +1732,16 @@ function App() {
               type="button"
               role="tab"
               aria-selected={activeBottomTab === "analytics"}
-              className={`dashboard-tab ${
-                activeBottomTab === "analytics" ? "dashboard-tab-active" : ""
+              className={`drawer-tab ${
+                activeBottomTab === "analytics" ? "drawer-tab-active" : ""
               }`}
-              onClick={() => setActiveBottomTab("analytics")}
+              onClick={() => {
+                setActiveBottomTab("analytics");
+                setBottomExpanded(true);
+                refreshAnalytics();
+              }}
             >
-              Real-Time Analytics
+              <span>REAL-TIME ANALYTICS</span>
               <span className="tab-pill">
                 {(liveAnalytics?.latency_samples?.length || 0) +
                   (liveAnalytics?.throughput_samples?.length || 0)}
@@ -1637,69 +1752,156 @@ function App() {
               type="button"
               role="tab"
               aria-selected={activeBottomTab === "simulation"}
-              className={`dashboard-tab ${
-                activeBottomTab === "simulation" ? "dashboard-tab-active" : ""
+              className={`drawer-tab ${
+                activeBottomTab === "simulation" ? "drawer-tab-active" : ""
               }`}
-              onClick={() => setActiveBottomTab("simulation")}
+              onClick={() => {
+                setActiveBottomTab("simulation");
+                setBottomExpanded(true);
+              }}
             >
-              Graph Simulation Metrics
+              <span>GRAPH SIMULATION METRICS</span>
               <span className="tab-pill tab-pill-sim">SIMULATED</span>
             </button>
           </div>
 
-          {activeBottomTab === "live" && (
-            <LiveMininetPanel
-              liveStatus={liveStatus}
-              liveMetrics={liveMetrics}
-              isLiveBusy={isLiveBusy}
-              liveError={liveError}
-              hasNodes={nodes.length > 0}
-              selectedSource={source}
-              selectedDestination={destination}
-              activePath={activePath}
-              installedLiveRoute={installedLiveRoute}
-              livePingResult={livePingResult}
-              getNodeLabel={getNodeLabel}
-              onRefreshStatus={refreshLiveStatus}
-              onStartLive={handleStartLiveNetwork}
-              onStopLive={handleStopLiveNetwork}
-              onVerifyLive={handleVerifyLiveNetwork}
-              onInstallActiveRoute={() => handleInstallLiveRoute(null)}
-              onPingPair={handlePingLivePair}
-              onFailLiveLink={handleFailLiveLink}
-              onRestoreLiveLink={handleRestoreLiveLink}
-              onFailLiveSwitch={handleFailLiveSwitch}
-              onRestoreLiveSwitch={handleRestoreLiveSwitch}
-            />
-          )}
+          <button
+            type="button"
+            className="drawer-toggle-btn"
+            onClick={() => setBottomExpanded((p) => !p)}
+            title={
+              bottomExpanded ? "Collapse Monitoring Panel" : "Expand Monitoring Panel"
+            }
+          >
+            {bottomExpanded ? (
+              <>
+                <ChevronDown size={15} />
+                <span>Collapse</span>
+              </>
+            ) : (
+              <>
+                <ChevronUp size={15} />
+                <span>Expand</span>
+              </>
+            )}
+          </button>
+        </div>
 
-          {activeBottomTab === "analytics" && (
-            <AnalyticsDashboard
-              analytics={liveAnalytics}
-              telemetry={liveTelemetry}
-              isLiveRunning={Boolean(liveStatus?.running)}
-              isBusy={isLiveBusy}
-              autoRefresh={analyticsAutoRefresh}
-              selectedSource={source}
-              selectedDestination={destination}
-              analyticsError={analyticsError}
-              onToggleAutoRefresh={() => setAnalyticsAutoRefresh((prev) => !prev)}
-              onRefresh={refreshAnalytics}
-              onMeasureThroughput={handleMeasureThroughput}
-              onResetSession={handleResetAnalytics}
-            />
-          )}
+        {bottomExpanded && (
+          <div className="drawer-content">
+            {activeBottomTab === "live" && (
+              <LiveMininetPanel
+                liveStatus={liveStatus}
+                liveMetrics={liveMetrics}
+                isLiveBusy={isLiveBusy}
+                liveError={liveError}
+                hasNodes={nodes.length > 0}
+                selectedSource={source}
+                selectedDestination={destination}
+                activePath={activePath}
+                installedLiveRoute={installedLiveRoute}
+                livePingResult={livePingResult}
+                getNodeLabel={getNodeLabel}
+                onRefreshStatus={refreshLiveStatus}
+                onStartLive={handleStartLiveNetwork}
+                onStopLive={handleStopLiveNetwork}
+                onVerifyLive={handleVerifyLiveNetwork}
+                onInstallActiveRoute={() => handleInstallLiveRoute(null)}
+                onPingPair={handlePingLivePair}
+                onFailLiveLink={handleFailLiveLink}
+                onRestoreLiveLink={handleRestoreLiveLink}
+                onFailLiveSwitch={handleFailLiveSwitch}
+                onRestoreLiveSwitch={handleRestoreLiveSwitch}
+              />
+            )}
 
-          {activeBottomTab === "simulation" && (
-            <MetricsDashboard
-              metrics={metrics}
-              getNodeLabel={getNodeLabel}
-              onRefresh={refreshMetrics}
-            />
-          )}
-        </main>
-      </div>
+            {activeBottomTab === "analytics" && (
+              <AnalyticsDashboard
+                analytics={liveAnalytics}
+                telemetry={liveTelemetry}
+                isLiveRunning={Boolean(liveStatus?.running)}
+                isBusy={isLiveBusy}
+                autoRefresh={analyticsAutoRefresh}
+                selectedSource={source}
+                selectedDestination={destination}
+                analyticsError={analyticsError}
+                onToggleAutoRefresh={() => setAnalyticsAutoRefresh((p) => !p)}
+                onRefresh={refreshAnalytics}
+                onMeasureThroughput={handleMeasureThroughput}
+                onResetSession={handleResetAnalytics}
+              />
+            )}
+
+            {activeBottomTab === "simulation" && (
+              <MetricsDashboard
+                metrics={metrics}
+                getNodeLabel={getNodeLabel}
+                onRefresh={refreshMetrics}
+              />
+            )}
+          </div>
+        )}
+      </section>
+
+      {settingsOpen && (
+        <div
+          className="soc-modal-backdrop"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Simulator Settings"
+        >
+          <div className="soc-modal">
+            <div className="soc-modal-header">
+              <h3>Platform Settings</h3>
+              <button
+                type="button"
+                className="toast-close"
+                onClick={() => setSettingsOpen(false)}
+                aria-label="Close settings"
+              >
+                <X size={16} />
+              </button>
+            </div>
+            <div className="soc-modal-body">
+              <div className="setting-row">
+                <span>Backend API Endpoint</span>
+                <code>
+                  {import.meta.env.VITE_API_BASE_URL || "http://localhost:5000"}
+                </code>
+              </div>
+              <div className="setting-row">
+                <span>Animated Packet Pulse</span>
+                <button
+                  type="button"
+                  className="secondary-action-btn"
+                  onClick={() => setPacketAnimationEnabled((p) => !p)}
+                >
+                  {packetAnimationEnabled ? "Enabled" : "Disabled"}
+                </button>
+              </div>
+              <div className="setting-row">
+                <span>Live Telemetry Auto-Refresh (3s)</span>
+                <button
+                  type="button"
+                  className="secondary-action-btn"
+                  onClick={() => setAnalyticsAutoRefresh((p) => !p)}
+                >
+                  {analyticsAutoRefresh ? "Enabled" : "Disabled"}
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
+  );
+}
+
+function App() {
+  return (
+    <ReactFlowProvider>
+      <SimulatorWorkspace />
+    </ReactFlowProvider>
   );
 }
 

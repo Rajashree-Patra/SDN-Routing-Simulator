@@ -14,6 +14,7 @@ function PacketEdge({
   targetPosition,
   style,
   data,
+  selected,
   markerEnd,
 }) {
   const [edgePath, labelX, labelY] = getBezierPath({
@@ -35,11 +36,23 @@ function PacketEdge({
 
   return (
     <>
-      <BaseEdge id={id} path={edgePath} style={style} markerEnd={markerEnd} />
+      <BaseEdge
+        id={id}
+        path={edgePath}
+        style={{
+          ...style,
+          filter: isOnRoute
+            ? "drop-shadow(0 0 6px rgba(59, 130, 246, 0.7))"
+            : selected
+            ? "drop-shadow(0 0 4px rgba(168, 85, 247, 0.6))"
+            : undefined,
+        }}
+        markerEnd={markerEnd}
+      />
 
       {animatePacket && (
         <g className="packet-marker" aria-hidden="true">
-          <circle r="7" fill="rgba(34, 197, 94, 0.35)">
+          <circle r="7" fill="rgba(56, 189, 248, 0.35)">
             <animateMotion
               dur={`${hopDuration}s`}
               begin={`${(hopIndex * 0.28) % hopDuration}s`}
@@ -50,7 +63,7 @@ function PacketEdge({
               calcMode="linear"
             />
           </circle>
-          <circle r="4" fill="#bbf7d0" stroke="#16a34a" strokeWidth="1.5">
+          <circle r="3.8" fill="#e0f2fe" stroke="#3b82f6" strokeWidth="1.5">
             <animateMotion
               dur={`${hopDuration}s`}
               begin={`${(hopIndex * 0.28) % hopDuration}s`}
@@ -71,6 +84,8 @@ function PacketEdge({
               ? "edge-label-down"
               : isOnRoute
               ? "edge-label-active"
+              : selected
+              ? "edge-label-selected"
               : ""
           }`}
           style={{
@@ -79,7 +94,7 @@ function PacketEdge({
             pointerEvents: "none",
           }}
         >
-          <span>Cost: {weight}</span>
+          <span>{weight}</span>
           {isDown && <span className="edge-status-tag">DOWN</span>}
         </div>
       </EdgeLabelRenderer>

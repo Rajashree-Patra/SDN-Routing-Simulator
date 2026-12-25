@@ -1,38 +1,5 @@
 import { Handle, Position } from "@xyflow/react";
-import { Monitor, Network, Router, Server, Shield } from "lucide-react";
-
-const DEVICE_META = {
-  host: {
-    Icon: Monitor,
-    tag: "HOST",
-    accent: "#38bdf8",
-    bg: "#0f293a",
-  },
-  server: {
-    Icon: Server,
-    tag: "SERVER",
-    accent: "#818cf8",
-    bg: "#1e1b4b",
-  },
-  switch: {
-    Icon: Network,
-    tag: "SWITCH",
-    accent: "#c084fc",
-    bg: "#2e1065",
-  },
-  router: {
-    Icon: Router,
-    tag: "ROUTER",
-    accent: "#fb923c",
-    bg: "#431407",
-  },
-  firewall: {
-    Icon: Shield,
-    tag: "FIREWALL",
-    accent: "#fb7185",
-    bg: "#4c0519",
-  },
-};
+import { DEVICE_META } from "../utils/deviceMeta";
 
 function DeviceNode({ id, data, selected }) {
   const nodeType = data?.nodeType || id.split("-")[0] || "host";
@@ -44,12 +11,12 @@ function DeviceNode({ id, data, selected }) {
 
   return (
     <div
-      className={`device-node device-type-${nodeType} ${
-        isDown ? "device-node-down" : ""
-      } ${selected ? "device-node-selected" : ""}`}
+      className={`floating-device device-type-${nodeType} ${
+        isDown ? "floating-device-down" : ""
+      } ${selected ? "floating-device-selected" : ""}`}
       style={{
         "--device-accent": meta.accent,
-        "--device-bg": meta.bg,
+        "--device-glow": meta.glow,
       }}
     >
       <Handle
@@ -57,31 +24,42 @@ function DeviceNode({ id, data, selected }) {
         position={Position.Top}
         className="device-handle"
       />
+      <Handle
+        type="target"
+        position={Position.Left}
+        id="left-target"
+        className="device-handle"
+      />
 
-      <div className="device-node-top">
-        <span className="device-type-tag">{meta.tag}</span>
+      <div className="floating-icon-stage">
+        <div className="floating-icon-halo">
+          <DeviceIcon size={30} strokeWidth={1.85} />
+        </div>
         <span
-          className={`device-status-pill ${isDown ? "pill-down" : "pill-up"}`}
-          title={`Status: ${status.toUpperCase()}`}
-        >
-          <span className="device-status-dot" />
-          {isDown ? "DOWN" : "UP"}
-        </span>
+          className={`floating-status-dot ${isDown ? "dot-down" : "dot-up"}`}
+          title={`${baseLabel}: ${status.toUpperCase()}`}
+        />
       </div>
 
-      <div className="device-node-body">
-        <div className="device-icon-wrap">
-          <DeviceIcon size={20} strokeWidth={2} />
+      <div className="floating-caption">
+        <div className="floating-label" title={baseLabel}>
+          {baseLabel}
         </div>
-        <div className="device-text">
-          <div className="device-label">{baseLabel}</div>
-          <div className="device-id">{id}</div>
+        <div className="floating-sub">
+          <span className="floating-id">{id}</span>
+          {isDown && <span className="floating-down-tag">DOWN</span>}
         </div>
       </div>
 
       <Handle
         type="source"
         position={Position.Bottom}
+        className="device-handle"
+      />
+      <Handle
+        type="source"
+        position={Position.Right}
+        id="right-source"
         className="device-handle"
       />
     </div>
