@@ -4,6 +4,7 @@ from flask_socketio import SocketIO
 
 from backend.controllers.topology_controller import topology_api
 from backend.controllers.routing_controller import routing_api
+from backend.controllers.simulation_controller import simulation_api
 
 app = Flask(__name__)
 CORS(app)
@@ -12,6 +13,7 @@ socketio = SocketIO(app, cors_allowed_origins="*")
 
 app.register_blueprint(topology_api)
 app.register_blueprint(routing_api)
+app.register_blueprint(simulation_api)
 
 
 @app.route("/")
