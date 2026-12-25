@@ -32,23 +32,14 @@ function DeviceNode({ id, data, selected }) {
       />
 
       <div className="floating-icon-stage">
-        <div className="floating-icon-halo">
-          <DeviceIcon size={30} strokeWidth={1.85} />
-        </div>
-        <span
-          className={`floating-status-dot ${isDown ? "dot-down" : "dot-up"}`}
-          title={`${baseLabel}: ${status.toUpperCase()}`}
-        />
+        <DeviceIcon size={36} strokeWidth={1.8} />
       </div>
 
       <div className="floating-caption">
-        <div className="floating-label" title={baseLabel}>
+        <span className="floating-label" title={`${baseLabel} (${id})`}>
           {baseLabel}
-        </div>
-        <div className="floating-sub">
-          <span className="floating-id">{id}</span>
-          {isDown && <span className="floating-down-tag">DOWN</span>}
-        </div>
+        </span>
+        {isDown && <span className="floating-down-tag">DOWN</span>}
       </div>
 
       <Handle
