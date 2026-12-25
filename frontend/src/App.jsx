@@ -30,35 +30,34 @@ function App() {
 
   const [routeResult, setRouteResult] = useState(null);
   const [availableRoutes, setAvailableRoutes] = useState([]);
-const [selectedRoute, setSelectedRoute] = useState([]);
-// Highlight the selected route on the network canvas
-const highlightRoute = (path) => {
-  setSelectedRoute(path);
+  const [isClearing, setIsClearing] = useState(false);
+  // Highlight the selected route on the network canvas
+  const highlightRoute = (path) => {
 
-  setEdges((currentEdges) =>
-    currentEdges.map((edge) => {
-      const isOnRoute = path.some(
-        (nodeId, index) =>
-          index < path.length - 1 &&
-          (
-            (edge.source === nodeId &&
-              edge.target === path[index + 1]) ||
-            (edge.target === nodeId &&
-              edge.source === path[index + 1])
-          )
-      );
+    setEdges((currentEdges) =>
+      currentEdges.map((edge) => {
+        const isOnRoute = path.some(
+          (nodeId, index) =>
+            index < path.length - 1 &&
+            (
+              (edge.source === nodeId &&
+                edge.target === path[index + 1]) ||
+              (edge.target === nodeId &&
+                edge.source === path[index + 1])
+            )
+        );
 
-      return {
-        ...edge,
-        animated: isOnRoute,
-        style: {
-          stroke: isOnRoute ? "#22c55e" : "#64748b",
-          strokeWidth: isOnRoute ? 4 : 1.5,
-        },
-      };
-    })
-  );
-};
+        return {
+          ...edge,
+          animated: isOnRoute,
+          style: {
+            stroke: isOnRoute ? "#22c55e" : "#64748b",
+            strokeWidth: isOnRoute ? 4 : 1.5,
+          },
+        };
+      })
+    );
+  };
   // Calculate shortest route
   const calculateRoute = async () => {
     if (!source || !destination) {
@@ -72,13 +71,14 @@ const highlightRoute = (path) => {
     }
 
     try {
+      await syncTopology();
       const response = await axios.post(
         "http://localhost:5000/api/route",
         { source, destination }
       );
 
       setRouteResult(response.data);
-highlightRoute(response.data.path);
+      highlightRoute(response.data.path);
     } catch (error) {
       console.error("Routing error:", error);
 
@@ -103,6 +103,7 @@ highlightRoute(response.data.path);
     }
 
     try {
+      await syncTopology();
       const response = await axios.post(
         "http://localhost:5000/api/routes",
         { source, destination }
@@ -121,65 +122,65 @@ highlightRoute(response.data.path);
     }
   };
 
-  // Connect nodes with custom link weight
-const onConnect = useCallback(
-  (connection) => {
-    const input = prompt("Enter link cost (positive number):", "1");
+    // Connect nodes with custom link weight
+    const onConnect = useCallback(
+      (connection) => {
+        const input = prompt("Enter link cost (positive number):", "1");
 
-    if (input === null) return;
+        if (input === null) return;
 
-    const weight = Number(input);
+        const weight = Number(input);
 
-    if (!Number.isFinite(weight) || weight <= 0) {
-      alert("Please enter a valid positive number!");
-      return;
-    }
+        if (!Number.isFinite(weight) || weight <= 0) {
+          alert("Please enter a valid positive number!");
+          return;
+        }
 
-    setEdges((eds) =>
-      addEdge(
-        {
-          ...connection,
-          label: `Cost: ${weight}`,
-          data: { weight },
-        },
-        eds
-      )
+        setEdges((eds) =>
+          addEdge(
+            {
+              ...connection,
+              label: `Cost: ${weight}`,
+              data: { weight },
+            },
+            eds
+          )
+        );
+      },
+      [setEdges]
     );
-  },
-  [setEdges]
-);
-// Edit an existing link's cost
-const editLinkWeight = (edgeId) => {
-  const edge = edges.find((item) => item.id === edgeId);
+    // Edit an existing link's cost
+    const editLinkWeight = (edgeId) => {
+      const edge = edges.find((item) => item.id === edgeId);
 
-  if (!edge) return;
+      if (!edge) return;
 
-  const input = prompt(
-    "Enter new link cost:",
-    String(edge.data?.weight || 1)
-  );
+      const input = prompt(
+        "Enter new link cost:",
+        String(edge.data?.weight || 1)
+      );
 
-  if (input === null) return;
+      if (input === null) return;
 
-  const weight = Number(input);
+      const weight = Number(input);
 
-  if (!Number.isFinite(weight) || weight <= 0) {
-    alert("Please enter a valid positive number!");
-    return;
-  }
+      if (!Number.isFinite(weight) || weight <= 0) {
+        alert("Please enter a valid positive number!");
+        return;
+      }
 
-  setEdges((currentEdges) =>
-    currentEdges.map((item) =>
-      item.id === edgeId
-        ? {
-            ...item,
-            label: `Cost: ${weight}`,
-            data: { ...item.data, weight },
-          }
-        : item
-    )
-  );
-};
+      setEdges((currentEdges) =>
+        currentEdges.map((item) =>
+          item.id === edgeId
+            ? {
+                ...item,
+                label: `Cost: ${weight}`,
+                data: { ...item.data, weight },
+              }
+            : item
+        )
+      );
+    };
   // Add network nodes
   const addNetworkNode = (type) => {
     if (nodes.length >= 40) {
@@ -224,34 +225,55 @@ const editLinkWeight = (edgeId) => {
     setNodes((nds) => [...nds, newNode]);
   };
 
+  const syncTopology = async () => {
+    return axios.post(
+      "http://localhost:5000/api/topology",
+      {
+        nodes: nodes.map((node) => ({
+          id: node.id,
+          type: node.id.split("-")[0],
+          label: node.data.label,
+        })),
+        edges: edges.map((edge) => ({
+          source: edge.source,
+          target: edge.target,
+          weight: edge.data?.weight ?? 1,
+        })),
+      }
+    );
+  };
+
   // Save topology
   const saveTopology = async () => {
     try {
-      const response = await axios.post(
-        "http://localhost:5000/api/topology",
-        {
-          nodes: nodes.map((node) => ({
-            id: node.id,
-            type: node.id.split("-")[0],
-            label: node.data.label,
-          })),
-          edges: edges.map((edge) => ({
-  source: edge.source,
-  target: edge.target,
-  weight: edge.data?.weight || 1,
-})),
-        }
-      );
-
+      const response = await syncTopology();
       alert(response.data.message);
     } catch (error) {
       console.error("Error saving topology:", error);
-      alert("Could not connect to backend!");
+      alert(
+        error.response?.data?.error ||
+        "Could not save topology. Check backend connection."
+      );
     }
   };
 
   // Clear topology
-  const clearTopology = () => {
+  const clearTopology = async () => {
+    setIsClearing(true);
+
+    try {
+      await axios.delete("http://localhost:5000/api/topology");
+    } catch (error) {
+      console.error("Error clearing topology:", error);
+      alert(
+        error.response?.data?.error ||
+        "Could not clear topology from the backend."
+      );
+      return;
+    } finally {
+      setIsClearing(false);
+    }
+
     setNodes([]);
     setEdges([]);
 
@@ -293,15 +315,15 @@ const editLinkWeight = (edgeId) => {
             Add devices to your network
           </p>
 
-          <button onClick={() => addNetworkNode("host")}>
+          <button disabled={isClearing} onClick={() => addNetworkNode("host")}>
             + Add Host
           </button>
 
-          <button onClick={() => addNetworkNode("switch")}>
+          <button disabled={isClearing} onClick={() => addNetworkNode("switch")}>
             + Add Switch
           </button>
 
-          <button onClick={() => addNetworkNode("router")}>
+          <button disabled={isClearing} onClick={() => addNetworkNode("router")}>
             + Add Router
           </button>
 
@@ -319,12 +341,13 @@ const editLinkWeight = (edgeId) => {
             <strong>{edges.length}</strong>
           </div>
 
-          <button onClick={saveTopology}>
+          <button disabled={isClearing} onClick={saveTopology}>
             Save Topology
           </button>
 
           <button
             className="clear-button"
+            disabled={isClearing}
             onClick={clearTopology}
           >
             Clear Topology
@@ -376,11 +399,11 @@ const editLinkWeight = (edgeId) => {
               ))}
             </select>
 
-            <button onClick={calculateRoute}>
+            <button disabled={isClearing} onClick={calculateRoute}>
               Calculate Shortest Route
             </button>
 
-            <button onClick={calculateMultipleRoutes}>
+            <button disabled={isClearing} onClick={calculateMultipleRoutes}>
               Find Alternative Routes
             </button>
 
@@ -477,11 +500,15 @@ const editLinkWeight = (edgeId) => {
             </div>
           </div>
 
-          <div className="flow-container">
+          <div
+            className="flow-container"
+            style={{ pointerEvents: isClearing ? "none" : "auto" }}
+          >
 
             <ReactFlow
               nodes={nodes}
               edges={edges}
+              onEdgeDoubleClick={(_, edge) => editLinkWeight(edge.id)}
               defaultEdgeOptions={{
   type: "default",
   labelStyle: { fill: "#ffffff", fontWeight: 600 },
