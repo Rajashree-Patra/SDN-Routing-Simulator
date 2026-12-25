@@ -36,3 +36,20 @@ export const restoreSwitch = (switchId) =>
   apiClient.post("/api/simulation/restore-switch", { switch_id: switchId });
 
 export const getMetrics = () => apiClient.get("/api/metrics");
+
+export const getLiveStatus = () => apiClient.get("/api/live/status");
+
+export const startLiveNetwork = (payload) =>
+  apiClient.post("/api/live/start", payload || {});
+
+export const stopLiveNetwork = () => apiClient.post("/api/live/stop");
+
+export const verifyLiveNetwork = () => apiClient.post("/api/live/verify");
+
+export const installLiveRoute = (source, destination, path) =>
+  apiClient.post("/api/live/install-route", { source, destination, path });
+
+export const pingLivePair = (source, destination, count = 4) =>
+  apiClient.post("/api/live/ping-pair", { source, destination, count });
+
+export const getLiveFlows = () => apiClient.get("/api/live/flows");

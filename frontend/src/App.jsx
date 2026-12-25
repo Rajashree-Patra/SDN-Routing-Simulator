@@ -23,9 +23,16 @@ import {
   failSwitch as apiFailSwitch,
   restoreSwitch as apiRestoreSwitch,
   getMetrics as apiGetMetrics,
+  getLiveStatus as apiGetLiveStatus,
+  startLiveNetwork as apiStartLiveNetwork,
+  stopLiveNetwork as apiStopLiveNetwork,
+  verifyLiveNetwork as apiVerifyLiveNetwork,
+  installLiveRoute as apiInstallLiveRoute,
+  pingLivePair as apiPingLivePair,
 } from "./api";
 import PacketEdge from "./components/PacketEdge";
 import MetricsDashboard from "./components/MetricsDashboard";
+import LiveMininetPanel from "./components/LiveMininetPanel";
 
 const EDGE_TYPES = {
   packetEdge: PacketEdge,
@@ -180,6 +187,11 @@ function App() {
   const [packetAnimationEnabled, setPacketAnimationEnabled] = useState(true);
 
   const [metrics, setMetrics] = useState(null);
+  const [liveStatus, setLiveStatus] = useState(null);
+  const [liveError, setLiveError] = useState(null);
+  const [isLiveBusy, setIsLiveBusy] = useState(false);
+  const [installedLiveRoute, setInstalledLiveRoute] = useState(null);
+  const [livePingResult, setLivePingResult] = useState(null);
   const [statusMessage, setStatusMessage] = useState(null);
   const [topologyDirty, setTopologyDirty] = useState(false);
   const [isClearing, setIsClearing] = useState(false);
@@ -267,6 +279,22 @@ function App() {
     }
   }, []);
 
+  const refreshLiveStatus = useCallback(async () => {
+    try {
+      const response = await apiGetLiveStatus();
+      setLiveStatus(response.data);
+      setLiveError(null);
+      return response.data;
+    } catch (error) {
+      const message =
+        error.response?.data?.error ||
+        "Unable to query live Mininet status from backend.";
+      setLiveStatus(error.response?.data || null);
+      setLiveError(message);
+      return null;
+    }
+  }, []);
+
   useEffect(() => {
     let active = true;
 
@@ -278,6 +306,18 @@ function App() {
       })
       .catch((error) => {
         console.error("Failed to fetch initial metrics:", error);
+      });
+
+    apiGetLiveStatus()
+      .then((response) => {
+        if (active) {
+          setLiveStatus(response.data);
+        }
+      })
+      .catch((error) => {
+        if (active) {
+          setLiveStatus(error.response?.data || null);
+        }
       });
 
     return () => {
@@ -776,6 +816,125 @@ function App() {
     }
   };
 
+  const handleStartLiveNetwork = async () => {
+    setIsLiveBusy(true);
+    setLiveError(null);
+    setInstalledLiveRoute(null);
+    setLivePingResult(null);
+    try {
+      await ensureTopologySynced();
+      const response = await apiStartLiveNetwork();
+      setLiveStatus(response.data);
+      showStatus("Live Mininet network started and connected to OS-Ken.", "success");
+    } catch (error) {
+      const message =
+        error.response?.data?.error || "Failed to start live Mininet network.";
+      setLiveError(message);
+      await refreshLiveStatus();
+    } finally {
+      setIsLiveBusy(false);
+    }
+  };
+
+  const handleStopLiveNetwork = async () => {
+    setIsLiveBusy(true);
+    setLiveError(null);
+    try {
+      const response = await apiStopLiveNetwork();
+      setLiveStatus(response.data);
+      setInstalledLiveRoute(null);
+      setLivePingResult(null);
+      showStatus("Live Mininet network stopped (OS-Ken controller remains running).", "info");
+    } catch (error) {
+      const message =
+        error.response?.data?.error || "Failed to stop live Mininet network.";
+      setLiveError(message);
+      await refreshLiveStatus();
+    } finally {
+      setIsLiveBusy(false);
+    }
+  };
+
+  const handleVerifyLiveNetwork = async () => {
+    setIsLiveBusy(true);
+    setLiveError(null);
+    setLivePingResult(null);
+    try {
+      const response = await apiVerifyLiveNetwork();
+      const latestStatus = await refreshLiveStatus();
+      if (!latestStatus) {
+        setLiveStatus((prev) =>
+          prev ? { ...prev, last_verify: response.data } : prev
+        );
+      }
+      showStatus(
+        response.data.message,
+        response.data.passed ? "success" : "error"
+      );
+    } catch (error) {
+      const message =
+        error.response?.data?.error || "Live Mininet ping verification failed.";
+      setLiveError(message);
+    } finally {
+      setIsLiveBusy(false);
+    }
+  };
+
+  const handleInstallLiveRoute = async (pathOverride = null) => {
+    const targetPath = Array.isArray(pathOverride) ? pathOverride : activePath;
+    if (!targetPath || targetPath.length < 3) {
+      setLiveError("Calculate or select a route first before applying to live Mininet.");
+      return;
+    }
+
+    setIsLiveBusy(true);
+    setLiveError(null);
+    try {
+      if (Array.isArray(pathOverride)) {
+        highlightRoute(pathOverride);
+      }
+      const response = await apiInstallLiveRoute(
+        targetPath[0],
+        targetPath[targetPath.length - 1],
+        targetPath
+      );
+      setInstalledLiveRoute(response.data);
+      await refreshMetrics();
+      showStatus(response.data.message, "success");
+    } catch (error) {
+      const message =
+        error.response?.data?.error ||
+        "Failed to install OpenFlow 1.3 route on OS-Ken.";
+      setLiveError(message);
+    } finally {
+      setIsLiveBusy(false);
+    }
+  };
+
+  const handlePingLivePair = async () => {
+    if (!source || !destination || source === destination) {
+      setLiveError("Select two different hosts as Source and Destination.");
+      return;
+    }
+
+    setIsLiveBusy(true);
+    setLiveError(null);
+    try {
+      const response = await apiPingLivePair(source, destination, 4);
+      setLivePingResult(response.data);
+      showStatus(
+        response.data.message,
+        response.data.passed ? "success" : "error"
+      );
+    } catch (error) {
+      const message =
+        error.response?.data?.error || "Real Mininet host-to-host ping failed.";
+      setLiveError(message);
+    } finally {
+      setIsLiveBusy(false);
+    }
+  };
+
   const switchNodes = nodes.filter((node) => getNodeType(node) === "switch");
   const isBusy = isClearing || isSimulating;
 
@@ -951,6 +1110,16 @@ function App() {
                     <p>
                       <strong>Hops:</strong> {routeResult.hops}
                     </p>
+
+                    {liveStatus?.running && (
+                      <button
+                        type="button"
+                        disabled={isLiveBusy}
+                        onClick={() => handleInstallLiveRoute(routeResult.path)}
+                      >
+                        Apply Route to Live Mininet
+                      </button>
+                    )}
                   </>
                 )}
               </div>
@@ -978,6 +1147,16 @@ function App() {
                     <button onClick={() => highlightRoute(route.path)}>
                       Highlight This Route
                     </button>
+                    {liveStatus?.running && (
+                      <button
+                        type="button"
+                        style={{ marginLeft: "8px" }}
+                        disabled={isLiveBusy}
+                        onClick={() => handleInstallLiveRoute(route.path)}
+                      >
+                        Apply to Live Mininet
+                      </button>
+                    )}
 
                     <hr />
                   </div>
@@ -1107,6 +1286,25 @@ function App() {
             metrics={metrics}
             getNodeLabel={getNodeLabel}
             onRefresh={refreshMetrics}
+          />
+
+          <LiveMininetPanel
+            liveStatus={liveStatus}
+            isLiveBusy={isLiveBusy}
+            liveError={liveError}
+            hasNodes={nodes.length > 0}
+            selectedSource={source}
+            selectedDestination={destination}
+            activePath={activePath}
+            installedLiveRoute={installedLiveRoute}
+            livePingResult={livePingResult}
+            getNodeLabel={getNodeLabel}
+            onRefreshStatus={refreshLiveStatus}
+            onStartLive={handleStartLiveNetwork}
+            onStopLive={handleStopLiveNetwork}
+            onVerifyLive={handleVerifyLiveNetwork}
+            onInstallActiveRoute={() => handleInstallLiveRoute(null)}
+            onPingPair={handlePingLivePair}
           />
         </main>
       </div>

@@ -1,0 +1,347 @@
+import os
+import unittest
+from unittest.mock import patch
+
+from backend.app import app
+from backend.controllers.topology_controller import topology_manager
+
+
+def diamond_topology():
+    return {
+        "nodes": [
+            {"id": "host-1", "type": "host", "label": "Host 1"},
+            {"id": "switch-1", "type": "switch", "label": "Switch 1"},
+            {"id": "switch-2", "type": "switch", "label": "Switch 2"},
+            {"id": "switch-3", "type": "switch", "label": "Switch 3"},
+            {"id": "switch-4", "type": "switch", "label": "Switch 4"},
+            {"id": "host-2", "type": "host", "label": "Host 2"},
+        ],
+        "edges": [
+            {"source": "host-1", "target": "switch-1", "weight": 1},
+            {"source": "switch-1", "target": "switch-2", "weight": 1},
+            {"source": "switch-2", "target": "switch-4", "weight": 1},
+            {"source": "switch-1", "target": "switch-3", "weight": 5},
+            {"source": "switch-3", "target": "switch-4", "weight": 5},
+            {"source": "switch-4", "target": "host-2", "weight": 1},
+        ],
+    }
+
+
+def diamond_bridge_status():
+    return {
+        "available": True,
+        "running": True,
+        "state": "running",
+        "hosts": [
+            {
+                "id": "host-1",
+                "mn_name": "h1",
+                "ip": "10.0.0.1",
+                "mac": "00:00:00:00:00:01",
+                "switch_id": "switch-1",
+                "switch_dpid": "0000000000000001",
+                "switch_port": 1,
+            },
+            {
+                "id": "host-2",
+                "mn_name": "h2",
+                "ip": "10.0.0.2",
+                "mac": "00:00:00:00:00:02",
+                "switch_id": "switch-4",
+                "switch_dpid": "0000000000000004",
+                "switch_port": 3,
+            },
+        ],
+        "switches": [
+            {"id": "switch-1", "mn_name": "s1", "dpid": "0000000000000001"},
+            {"id": "switch-2", "mn_name": "s2", "dpid": "0000000000000002"},
+            {"id": "switch-3", "mn_name": "s3", "dpid": "0000000000000003"},
+            {"id": "switch-4", "mn_name": "s4", "dpid": "0000000000000004"},
+        ],
+        "inter_switch_links": [
+            {
+                "source_id": "switch-1",
+                "target_id": "switch-2",
+                "source_port": 2,
+                "target_port": 1,
+            },
+            {
+                "source_id": "switch-2",
+                "target_id": "switch-4",
+                "source_port": 2,
+                "target_port": 1,
+            },
+            {
+                "source_id": "switch-1",
+                "target_id": "switch-3",
+                "source_port": 3,
+                "target_port": 1,
+            },
+            {
+                "source_id": "switch-3",
+                "target_id": "switch-4",
+                "source_port": 2,
+                "target_port": 2,
+            },
+        ],
+    }
+
+
+class LiveApiTests(unittest.TestCase):
+    def setUp(self):
+        self.client = app.test_client()
+        topology_manager.clear()
+
+    def tearDown(self):
+        topology_manager.clear()
+
+    def _save_sample_topology(self):
+        response = self.client.post(
+            "/api/topology",
+            json={
+                "nodes": [
+                    {"id": "host-1", "type": "host", "label": "Host 1"},
+                    {"id": "switch-1", "type": "switch", "label": "Switch 1"},
+                    {"id": "host-2", "type": "host", "label": "Host 2"},
+                ],
+                "edges": [
+                    {"source": "host-1", "target": "switch-1", "weight": 1},
+                    {"source": "switch-1", "target": "host-2", "weight": 1},
+                ],
+            },
+        )
+        self.assertEqual(response.status_code, 200)
+
+    def test_status_when_bridge_offline_returns_graceful_state(self):
+        with patch(
+            "backend.controllers.live_controller._call_bridge",
+            return_value=(
+                None,
+                {
+                    "available": False,
+                    "is_simulated": False,
+                    "metrics_source": "mininet_live",
+                    "state": "bridge_offline",
+                    "running": False,
+                    "error": "Mininet bridge is not reachable.",
+                },
+            ),
+        ):
+            response = self.client.get("/api/live/status")
+
+        self.assertEqual(response.status_code, 200)
+        self.assertFalse(response.json["available"])
+        self.assertEqual(response.json["state"], "bridge_offline")
+        self.assertFalse(response.json["is_simulated"])
+
+    def test_status_reports_auth_mismatch_as_bad_gateway(self):
+        with patch(
+            "backend.controllers.live_controller._call_bridge",
+            return_value=(401, {"error": "Unauthorized"}),
+        ):
+            response = self.client.get("/api/live/status")
+
+        self.assertEqual(response.status_code, 502)
+        self.assertEqual(response.json["state"], "unauthorized")
+
+    def test_start_requires_saved_topology(self):
+        response = self.client.post("/api/live/start")
+        self.assertEqual(response.status_code, 400)
+        self.assertIn("No saved topology", response.json["error"])
+
+    def test_start_forwards_saved_topology_to_bridge(self):
+        self._save_sample_topology()
+        expected_status = {
+            "available": True,
+            "is_simulated": False,
+            "metrics_source": "mininet_live",
+            "state": "running",
+            "running": True,
+            "host_count": 2,
+            "switch_count": 1,
+        }
+
+        with patch(
+            "backend.controllers.live_controller._call_bridge",
+            return_value=(200, expected_status),
+        ) as mock_bridge:
+            response = self.client.post("/api/live/start")
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json["state"], "running")
+        mock_bridge.assert_called_once()
+
+    def test_stop_and_verify_forward_and_handle_offline_bridge(self):
+        with patch(
+            "backend.controllers.live_controller._call_bridge",
+            return_value=(200, {"state": "idle", "running": False}),
+        ), patch(
+            "backend.controllers.live_controller._call_controller",
+            return_value=(200, {"status": "cleared"}),
+        ) as mock_ctrl:
+            stop_res = self.client.post("/api/live/stop")
+        self.assertEqual(stop_res.status_code, 200)
+        mock_ctrl.assert_called_once()
+
+        with patch(
+            "backend.controllers.live_controller._call_bridge",
+            return_value=(
+                200,
+                {
+                    "is_simulated": False,
+                    "metrics_source": "mininet_live",
+                    "packet_loss_percent": 0.0,
+                    "passed": True,
+                },
+            ),
+        ):
+            verify_res = self.client.post("/api/live/verify")
+        self.assertEqual(verify_res.status_code, 200)
+        self.assertTrue(verify_res.json["passed"])
+
+    def test_install_route_translates_diamond_dijkstra_and_alternative_paths(self):
+        self.client.post("/api/topology", json=diamond_topology())
+
+        with patch(
+            "backend.controllers.live_controller._call_bridge",
+            return_value=(200, diamond_bridge_status()),
+        ), patch(
+            "backend.controllers.live_controller._call_controller",
+            return_value=(
+                200,
+                {"status": "installed", "route_key": "10.0.0.1->10.0.0.2", "replaced": False},
+            ),
+        ) as mock_ctrl:
+            # Install shortest path (through switch-2)
+            res = self.client.post(
+                "/api/live/install-route",
+                json={"source": "host-1", "destination": "host-2"},
+            )
+
+        self.assertEqual(res.status_code, 200)
+        self.assertFalse(res.json["is_simulated"])
+        self.assertEqual(
+            res.json["path"],
+            ["host-1", "switch-1", "switch-2", "switch-4", "host-2"],
+        )
+        self.assertEqual(res.json["total_cost"], 4)
+
+        _, ctrl_kwargs = mock_ctrl.call_args
+        hops = ctrl_kwargs["payload"]["hops"]
+        self.assertEqual(
+            hops,
+            [
+                {"dpid": "0000000000000001", "forward_port": 2, "reverse_port": 1},
+                {"dpid": "0000000000000002", "forward_port": 2, "reverse_port": 1},
+                {"dpid": "0000000000000004", "forward_port": 3, "reverse_port": 1},
+            ],
+        )
+
+        # Install alternative path (through switch-3)
+        alt_path = ["host-1", "switch-1", "switch-3", "switch-4", "host-2"]
+        with patch(
+            "backend.controllers.live_controller._call_bridge",
+            return_value=(200, diamond_bridge_status()),
+        ), patch(
+            "backend.controllers.live_controller._call_controller",
+            return_value=(
+                200,
+                {"status": "installed", "route_key": "10.0.0.1->10.0.0.2", "replaced": True},
+            ),
+        ) as mock_ctrl_alt:
+            res_alt = self.client.post(
+                "/api/live/install-route",
+                json={"source": "host-1", "destination": "host-2", "path": alt_path},
+            )
+
+        self.assertEqual(res_alt.status_code, 200)
+        self.assertTrue(res_alt.json["replaced"])
+        alt_hops = mock_ctrl_alt.call_args.kwargs["payload"]["hops"]
+        self.assertEqual(
+            alt_hops,
+            [
+                {"dpid": "0000000000000001", "forward_port": 3, "reverse_port": 1},
+                {"dpid": "0000000000000003", "forward_port": 2, "reverse_port": 1},
+                {"dpid": "0000000000000004", "forward_port": 3, "reverse_port": 2},
+            ],
+        )
+
+    def test_install_route_rejects_failed_link_and_invalid_paths(self):
+        self.client.post("/api/topology", json=diamond_topology())
+        self.client.post(
+            "/api/simulation/fail-link",
+            json={"source": "switch-1", "target": "switch-2"},
+        )
+
+        with patch(
+            "backend.controllers.live_controller._call_bridge",
+            return_value=(200, diamond_bridge_status()),
+        ):
+            res = self.client.post(
+                "/api/live/install-route",
+                json={
+                    "path": ["host-1", "switch-1", "switch-2", "switch-4", "host-2"],
+                },
+            )
+        self.assertEqual(res.status_code, 400)
+        self.assertIn("down", res.json["error"].lower())
+
+        # Reject path not ending at a host
+        with patch(
+            "backend.controllers.live_controller._call_bridge",
+            return_value=(200, diamond_bridge_status()),
+        ):
+            res_bad = self.client.post(
+                "/api/live/install-route",
+                json={"path": ["host-1", "switch-1", "switch-4"]},
+            )
+        self.assertEqual(res_bad.status_code, 400)
+
+    def test_ping_pair_validates_hosts_and_forwards(self):
+        self._save_sample_topology()
+
+        bad = self.client.post(
+            "/api/live/ping-pair",
+            json={"source": "host-1", "destination": "switch-1"},
+        )
+        self.assertEqual(bad.status_code, 400)
+
+        with patch(
+            "backend.controllers.live_controller._call_bridge",
+            return_value=(
+                200,
+                {
+                    "is_simulated": False,
+                    "metrics_source": "mininet_live",
+                    "passed": True,
+                    "packet_loss_percent": 0.0,
+                    "rtt_avg_ms": 0.123,
+                    "switch_flow_counters": [
+                        {"id": "switch-1", "mn_name": "s1", "explicit_route_packets": 4}
+                    ],
+                },
+            ),
+        ):
+            ok_res = self.client.post(
+                "/api/live/ping-pair",
+                json={"source": "host-1", "destination": "host-2", "count": 4},
+            )
+        self.assertEqual(ok_res.status_code, 200)
+        self.assertTrue(ok_res.json["passed"])
+        self.assertFalse(ok_res.json["is_simulated"])
+        self.assertEqual(ok_res.json["rtt_avg_ms"], 0.123)
+
+    def test_rejects_non_loopback_bridge_url(self):
+        with patch.dict(
+            os.environ,
+            {"MININET_BRIDGE_URL": "http://192.168.1.50:5051"},
+            clear=False,
+        ):
+            response = self.client.get("/api/live/status")
+
+        self.assertEqual(response.status_code, 500)
+        self.assertIn("loopback", response.json["error"].lower())
+
+
+if __name__ == "__main__":
+    unittest.main()

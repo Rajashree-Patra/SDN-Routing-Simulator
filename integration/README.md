@@ -100,3 +100,50 @@ mininet> exit
 ```bash
 PYTHONDONTWRITEBYTECODE=1 /usr/bin/python3 -m unittest discover -s integration/tests -v
 ```
+
+---
+
+## Phase 4D — Full-Stack Live Mininet Bridge (React + Flask + Mininet + OS-Ken)
+
+Connects the React UI and Flask backend to live Mininet via a **strictly loopback-only (`127.0.0.1:5051`), token-authenticated bridge** (`integration/mininet_service.py`). Flask remains unprivileged and never executes `sudo` or shell commands.
+
+### Security & Lifecycle Guarantees
+- **Required shared-token auth:** `start_mininet_service.sh` generates a mode-`0600` token at `~/.sdn_mininet_bridge_token` (outside the Git repo) unless `MININET_BRIDGE_TOKEN` is set. Every bridge endpoint (`/status`, `/start`, `/stop`, `/verify`) rejects missing/invalid `X-Bridge-Token` headers with HTTP `401`.
+- **Loopback-only binding:** `mininet_service.py` refuses any bind host other than `127.0.0.1`, and Flask's `live_controller.py` refuses any non-loopback `MININET_BRIDGE_URL`.
+- **Single-instance lock:** Concurrent `/start` calls return HTTP `409`.
+- **OS-Ken independence:** Clicking **Stop Live Network** (`POST /api/live/stop`) calls `net.stop()` only and leaves the OS-Ken controller running.
+
+### 3-Terminal Startup Workflow
+
+**Terminal 1 — Start OS-Ken OpenFlow 1.3 Controller (system Python):**
+```bash
+cd ~/SDN-Routing-Simulator
+./integration/start_controller.sh
+```
+
+**Terminal 2 — Start Authenticated Mininet Bridge (system Python + sudo):**
+```bash
+cd ~/SDN-Routing-Simulator
+./integration/start_mininet_service.sh
+```
+
+**Terminal 3 — Start Flask Backend (`./venv`) & React Frontend (`frontend/`):**
+```bash
+cd ~/SDN-Routing-Simulator
+./venv/bin/python -m backend.app
+```
+And in another tab for the Vite dev server:
+```bash
+cd ~/SDN-Routing-Simulator/frontend
+npm run dev
+```
+
+### Unexpected Bridge Termination & Safe Recovery
+If the Mininet bridge process is killed unexpectedly (e.g., `SIGKILL`, terminal closed, or power loss) while a live network was running, orphaned Mininet network namespaces, veth pairs, or OVS bridges (`s1`, `s2`, ...) may remain:
+1. Check OVS state: `./integration/inspect_mininet.sh`
+2. Clean up all orphaned Mininet/OVS interfaces and namespaces safely:
+   ```bash
+   ./integration/stop_mininet.sh
+   ```
+   *(This runs `sudo /usr/bin/mn -c` and does not stop OS-Ken.)*
+3. Restart the bridge with `./integration/start_mininet_service.sh` and click **Refresh Live Status** in the UI.
